@@ -1,0 +1,19 @@
+[package]
+name = "ime-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "senti-ime-daemon"
+path = "src/main.rs"
+
+[dependencies]
+ime-protocol.workspace = true
+ime-core.workspace = true
+ime-predictor.workspace = true
+ime-history.workspace = true
+ime-platform.workspace = true
+
+[features]
+llama = ["ime-predictor/llama"]

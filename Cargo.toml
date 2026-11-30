@@ -4,3 +4,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ime-protocol = { path = "crates/ime-protocol" }
+ime-core = { path = "crates/ime-core" }
+ime-predictor = { path = "crates/ime-predictor" }
+ime-history = { path = "crates/ime-history" }
+ime-platform = { path = "crates/ime-platform" }
+
+[profile.release]
+lto = true
+panic = "abort"
