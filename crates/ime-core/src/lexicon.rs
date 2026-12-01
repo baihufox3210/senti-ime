@@ -202,8 +202,13 @@ impl EnglishLexicon {
         Ok(EnglishLexicon { words })
     }
 
+    /// 不分大小寫查詢。全部是小寫時直接查表，不配置新字串。
     pub fn contains(&self, w: &str) -> bool {
-        self.words.contains_key(&w.to_lowercase())
+        if w.chars().any(char::is_uppercase) {
+            self.words.contains_key(&w.to_lowercase())
+        } else {
+            self.words.contains_key(w)
+        }
     }
 
     pub fn add(&mut self, w: &str) {
