@@ -7,6 +7,10 @@ pub mod llm;
 pub mod segment;
 pub mod syllable;
 
+pub use engine::{Effect, Engine, EngineConfig};
+pub use keymap::{Dachen, Keymap};
+pub use lexicon::{EnglishLexicon, Lexicon, LexiconError, MemLexicon};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawKey {
     pub ch: char,
