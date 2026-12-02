@@ -2,6 +2,8 @@ use crate::lexicon::{Entry, Lexicon};
 use crate::segment::{Span, SpanKind};
 use crate::syllable::Syllable;
 
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
 use std::ops::Range;
 
 const EPS: f32 = 1e-6;
@@ -150,6 +152,77 @@ impl Decoder {
             });
         }
         out
+    }
+
+    pub fn candidates_ending_at(
+        &self,
+        spans: &[Span],
+        lex: &dyn Lexicon,
+        raw_end: usize,
+    ) -> Vec<Candidate> {
+        let Some(j) = spans.iter().position(|s| s.end == raw_end && is_zh(s)) else {
+            return Vec::new();
+        };
+        let first = spans[..j]
+            .iter()
+            .rposition(|s| !is_zh(s))
+            .map_or(0, |p| p + 1);
+        let syls: Vec<Syllable> = spans[first..=j].iter().filter_map(zh_syllable).collect();
+        let m = syls.len();
+        let max_len = lex.max_word_len().min(m);
+
+        let mut out: Vec<Candidate> = Vec::new();
+        for len in (1..=max_len).rev() {
+            let raw = spans[j + 1 - len].start..spans[j].end;
+            for e in lex
+                .lookup(&syls[m - len..])
+                .into_iter()
+                .take(self.cfg.max_alternatives)
+            {
+                if !out.iter().any(|c| c.text == e.text) {
+                    out.push(Candidate {
+                        text: e.text,
+                        raw: raw.clone(),
+                        syllables: len,
+                        cost: e.cost,
+                    });
+                }
+            }
+        }
+
+        if out.is_empty() && self.cfg.max_alternatives > 0 {
+            out.push(Candidate {
+                text: syls[m - 1].to_string(),
+                raw: spans[j].start..spans[j].end,
+                syllables: 1,
+                cost: self.cfg.unknown_syllable_cost,
+            });
+        }
+        out
+    }
+
+    pub fn nbest(
+        &self,
+        spans: &[Span],
+        lex: &dyn Lexicon,
+        locks: &[Lock],
+        k: usize,
+    ) -> Vec<Vec<Segment>> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let mut parts: Vec<Vec<Path>> = Vec::new();
+        for group in spans.chunk_by(|a, b| is_zh(a) == is_zh(b)) {
+            if is_zh(&group[0]) {
+                parts.push(run_nbest(group, lex, &self.cfg, locks, k));
+            } else {
+                parts.push(vec![Path {
+                    cost: 0.0,
+                    segments: group.iter().filter_map(english_segment).collect(),
+                }]);
+            }
+        }
+        combine(&parts, k)
     }
 }
 
@@ -389,6 +462,226 @@ fn map_locks(items: &[(Syllable, usize, usize)], locks: &[Lock]) -> Vec<RunLock>
         }
     }
     kept
+}
+
+struct Path {
+    cost: f32,
+    segments: Vec<Segment>,
+}
+
+struct Edge {
+    from: usize,
+    text: String,
+    cost: f32,
+    locked: bool,
+}
+
+struct Ranked<T> {
+    cost: f32,
+    count: usize,
+    item: T,
+}
+
+impl<T> PartialEq for Ranked<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<T> Eq for Ranked<T> {}
+
+impl<T> PartialOrd for Ranked<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for Ranked<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.count.cmp(&self.count))
+    }
+}
+
+const NBEST_POP_FACTOR: usize = 64;
+
+fn run_nbest(
+    run: &[Span],
+    lex: &dyn Lexicon,
+    cfg: &DecodeConfig,
+    locks: &[Lock],
+    k: usize,
+) -> Vec<Path> {
+    let items: Vec<(Syllable, usize, usize)> = run
+        .iter()
+        .filter_map(|s| zh_syllable(s).map(|y| (y, s.start, s.end)))
+        .collect();
+    let syls: Vec<Syllable> = items.iter().map(|x| x.0).collect();
+    let n = syls.len();
+    let max_len = lex.max_word_len().max(1);
+    let run_locks = map_locks(&items, locks);
+
+    let mut covered = vec![false; n];
+    let mut lock_ending = vec![None; n + 1];
+    for (li, l) in run_locks.iter().enumerate() {
+        covered[l.start..l.end].fill(true);
+        lock_ending[l.end] = Some(li);
+    }
+
+    let per_span = cfg.max_alternatives.max(1);
+    let mut edges: Vec<Vec<Edge>> = (0..=n).map(|_| Vec::new()).collect();
+    for end in 1..=n {
+        if let Some(li) = lock_ending[end] {
+            let l = &run_locks[li];
+            edges[end].push(Edge {
+                from: l.start,
+                text: l.text.clone(),
+                cost: cfg.segment_penalty,
+                locked: true,
+            });
+            continue;
+        }
+        for len in 1..=max_len.min(end) {
+            let from = end - len;
+            if covered[from] {
+                break;
+            }
+            let seg = &syls[from..end];
+            let entries = lex.lookup(seg);
+            if entries.is_empty() && len == 1 {
+                edges[end].push(Edge {
+                    from,
+                    text: seg[0].to_string(),
+                    cost: cfg.unknown_syllable_cost + cfg.segment_penalty,
+                    locked: false,
+                });
+            }
+            for e in entries.into_iter().take(per_span) {
+                edges[end].push(Edge {
+                    from,
+                    text: e.text,
+                    cost: e.cost + cfg.segment_penalty,
+                    locked: false,
+                });
+            }
+        }
+    }
+
+    let mut best: Vec<Option<f32>> = vec![None; n + 1];
+    best[0] = Some(0.0);
+    for end in 1..=n {
+        best[end] = edges[end]
+            .iter()
+            .filter_map(|e| Some(best[e.from]? + e.cost))
+            .min_by(f32::total_cmp);
+    }
+
+    let mut arena: Vec<(usize, usize, usize)> = Vec::new();
+    let mut heap = BinaryHeap::new();
+    heap.push(Ranked {
+        cost: best[n].unwrap_or(0.0),
+        count: 0,
+        item: (n, 0.0f32, usize::MAX),
+    });
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let mut pops = 0;
+
+    while let Some(Ranked { count, item, .. }) = heap.pop() {
+        let (pos, g, node) = item;
+        pops += 1;
+        if pops > k * NBEST_POP_FACTOR {
+            break;
+        }
+        if pos > 0 {
+            for (ei, e) in edges[pos].iter().enumerate() {
+                let Some(h) = best[e.from] else { continue };
+                arena.push((node, pos, ei));
+                heap.push(Ranked {
+                    cost: g + e.cost + h,
+                    count: count + 1,
+                    item: (e.from, g + e.cost, arena.len() - 1),
+                });
+            }
+            continue;
+        }
+
+        let mut segments = Vec::new();
+        let mut cur = node;
+        while cur != usize::MAX {
+            let (parent, end, ei) = arena[cur];
+            let e = &edges[end][ei];
+            segments.push(Segment {
+                text: e.text.clone(),
+                raw: items[e.from].1..items[end - 1].2,
+                kind: SegKind::Zh,
+                syllables: syls[e.from..end].to_vec(),
+                alternatives: Vec::new(),
+                pending: syls[end - 1].is_pending(),
+                locked: e.locked,
+                auto_corrected: false,
+            });
+            cur = parent;
+        }
+        let text: String = segments.iter().map(|g| g.text.as_str()).collect();
+        if seen.insert(text) {
+            out.push(Path { cost: g, segments });
+            if out.len() == k {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn combine(parts: &[Vec<Path>], k: usize) -> Vec<Vec<Segment>> {
+    if parts.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
+    let total = |idx: &[usize]| -> (f32, usize) {
+        parts.iter().zip(idx).fold((0.0, 0), |(c, n), (p, &i)| {
+            (c + p[i].cost, n + p[i].segments.len())
+        })
+    };
+    let start = vec![0; parts.len()];
+    let (cost, count) = total(&start);
+    let mut heap = BinaryHeap::from([Ranked {
+        cost,
+        count,
+        item: start.clone(),
+    }]);
+    let mut seen: HashSet<Vec<usize>> = HashSet::from([start]);
+    let mut out = Vec::new();
+
+    while let Some(Ranked { item: idx, .. }) = heap.pop() {
+        out.push(
+            parts
+                .iter()
+                .zip(&idx)
+                .flat_map(|(p, &i)| p[i].segments.iter().cloned())
+                .collect(),
+        );
+        if out.len() == k {
+            break;
+        }
+        for r in 0..parts.len() {
+            if idx[r] + 1 < parts[r].len() {
+                let mut next = idx.clone();
+                next[r] += 1;
+                if seen.insert(next.clone()) {
+                    let (cost, count) = total(&next);
+                    heap.push(Ranked {
+                        cost,
+                        count,
+                        item: next,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_zh(s: &Span) -> bool {
@@ -820,5 +1113,104 @@ mod tests {
 
         assert!(dec.candidates_at(&spans, &lex, 2).is_empty());
         assert!(dec.candidates_at(&spans, &lex, 99).is_empty());
+    }
+    fn sentence(segs: &[Segment]) -> String {
+        segs.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    const SPLIT: &str = "你\tㄋㄧˇ\t10\n妳\tㄋㄧˇ\t5\n好\tㄏㄠˇ\t10\n郝\tㄏㄠˇ\t1\n";
+
+    #[test]
+    fn nbest_enumerates_multi_word_edits_in_cost_order() {
+        let lex = lex(SPLIT);
+        let spans = zh_run(&["ㄋㄧˇ", "ㄏㄠˇ"]);
+        let got: Vec<String> = Decoder::default()
+            .nbest(&spans, &lex, &[], 10)
+            .iter()
+            .map(|s| sentence(s))
+            .collect();
+        assert_eq!(got, ["你好", "妳好", "你郝", "妳郝"]);
+    }
+
+    #[test]
+    fn nbest_first_matches_decode_and_respects_k() {
+        let lex = lex(SPLIT);
+        let spans = zh_run(&["ㄋㄧˇ", "ㄏㄠˇ"]);
+        let best = Decoder::default().nbest(&spans, &lex, &[], 2);
+        assert_eq!(best.len(), 2);
+        assert_eq!(sentence(&best[0]), sentence(&decode(&spans, &lex)));
+        assert!(Decoder::default().nbest(&spans, &lex, &[], 0).is_empty());
+    }
+
+    #[test]
+    fn nbest_dedups_same_text_from_different_segmentations() {
+        let lex = lex("天氣\tㄊㄧㄢ ㄑㄧˋ\t50\n天\tㄊㄧㄢ\t10\n氣\tㄑㄧˋ\t10\n");
+        let spans = zh_run(&["ㄊㄧㄢˉ", "ㄑㄧˋ"]);
+        let all = Decoder::default().nbest(&spans, &lex, &[], 10);
+        assert_eq!(all.len(), 1);
+        assert_eq!(texts(&all[0]), ["天氣"]);
+    }
+
+    #[test]
+    fn nbest_keeps_locked_segments() {
+        let lex = lex(SPLIT);
+        let spans = zh_run(&["ㄋㄧˇ", "ㄏㄠˇ"]);
+        let locks = [Lock {
+            raw: 0..1,
+            text: "妳".into(),
+        }];
+        let all = Decoder::default().nbest(&spans, &lex, &locks, 10);
+        let got: Vec<String> = all.iter().map(|s| sentence(s)).collect();
+        assert_eq!(got, ["妳好", "妳郝"]);
+        assert!(all.iter().all(|s| s[0].locked));
+    }
+
+    #[test]
+    fn nbest_combines_runs_around_english() {
+        let lex = lex(SPLIT);
+        let mut spans = zh_run(&["ㄋㄧˇ"]);
+        spans.push(Span {
+            start: 1,
+            end: 3,
+            kind: SpanKind::English("hi".into()),
+        });
+        spans.push(Span {
+            start: 3,
+            end: 4,
+            kind: SpanKind::Zhuyin(Syllable::parse("ㄏㄠˇ").unwrap()),
+        });
+        let got: Vec<String> = Decoder::default()
+            .nbest(&spans, &lex, &[], 3)
+            .iter()
+            .map(|s| sentence(s))
+            .collect();
+        assert_eq!(got, ["你hi好", "妳hi好", "你hi郝"]);
+    }
+
+    #[test]
+    fn candidates_ending_at_lists_words_that_end_there() {
+        let lex = lex("天氣\tㄊㄧㄢ ㄑㄧˋ\t50\n天\tㄊㄧㄢ\t10\n氣\tㄑㄧˋ\t10\n器\tㄑㄧˋ\t5\n");
+        let spans = zh_run(&["ㄊㄧㄢˉ", "ㄑㄧˋ"]);
+        let d = Decoder::default();
+        let end: Vec<(String, Range<usize>)> = d
+            .candidates_ending_at(&spans, &lex, 2)
+            .into_iter()
+            .map(|c| (c.text, c.raw))
+            .collect();
+        assert_eq!(
+            end,
+            [
+                ("天氣".to_string(), 0..2),
+                ("氣".to_string(), 1..2),
+                ("器".to_string(), 1..2)
+            ]
+        );
+        let first: Vec<String> = d
+            .candidates_ending_at(&spans, &lex, 1)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(first, ["天"]);
+        assert!(d.candidates_ending_at(&spans, &lex, 5).is_empty());
     }
 }

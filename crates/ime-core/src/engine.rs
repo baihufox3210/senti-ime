@@ -1,9 +1,9 @@
 use crate::context::ContextBuffer;
-use crate::decoder::{Decoder, Lock, SegKind, Segment};
+use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
 use crate::keymap::Keymap;
 use crate::lexicon::{EnglishLexicon, Lexicon};
 use crate::llm::{LlmJob, LlmResult};
-use crate::segment::{Costs, SpanKind, segment};
+use crate::segment::{Costs, Span, SpanKind, segment};
 use crate::{LangHint, RawKey};
 use ime_protocol::{
     Action, CtxId, KeyEvent, NamedKey, PreeditSeg, Response, ShellMsg, caps, mods, style,
@@ -20,6 +20,7 @@ pub struct EngineConfig {
     pub enable_llm: bool,
     pub max_llm_candidates: usize,
     pub page_size: usize,
+    pub decode: DecodeConfig,
 }
 
 impl Default for EngineConfig {
@@ -31,6 +32,10 @@ impl Default for EngineConfig {
             enable_llm: true,
             max_llm_candidates: 5,
             page_size: 9,
+            decode: DecodeConfig {
+                segment_penalty: 1.0,
+                ..DecodeConfig::default()
+            },
         }
     }
 }
@@ -77,8 +82,20 @@ struct Override {
 
 #[derive(Debug, Clone)]
 struct CandMode {
-    seg: usize,
+    items: Vec<Candidate>,
     selected: usize,
+}
+
+type WordEdit = (Range<usize>, String);
+
+#[derive(Debug, Clone)]
+struct AutoEdit {
+    added: Vec<Range<usize>>,
+    original: Vec<(Range<usize>, String)>,
+}
+
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 #[derive(Default)]
@@ -88,14 +105,15 @@ struct CtxState {
     raw: Vec<RawKey>,
     cursor: usize,
     stops: Vec<usize>,
+    spans: Vec<Span>,
     overrides: HashMap<(usize, usize), Override>,
     segments: Vec<Segment>,
     generation: u64,
     ghost: Option<String>,
     cand: Option<CandMode>,
     context: ContextBuffer,
-    last_auto: Option<(Range<usize>, String)>,
-    job_alts: Vec<Option<(Range<usize>, String)>>,
+    last_auto: Option<AutoEdit>,
+    job_alts: Vec<Option<Vec<WordEdit>>>,
     decoder: Decoder,
 }
 
@@ -149,39 +167,79 @@ impl CtxState {
 
     fn insert_key(&mut self, key: RawKey) {
         let at = self.cursor;
+        self.reshape_overrides(at, at, 1);
         self.raw.insert(at, key);
-        self.overrides = std::mem::take(&mut self.overrides)
-            .into_iter()
-            .filter_map(|((b, e), o)| {
-                if e <= at {
-                    Some(((b, e), o))
-                } else if b >= at {
-                    Some(((b + 1, e + 1), o))
-                } else {
-                    None
-                }
-            })
-            .collect();
         self.cursor += 1;
     }
 
     fn remove_key(&mut self, at: usize) {
+        self.reshape_overrides(at, at + 1, -1);
         self.raw.remove(at);
-        self.overrides = std::mem::take(&mut self.overrides)
-            .into_iter()
-            .filter_map(|((b, e), o)| {
-                if e <= at {
-                    Some(((b, e), o))
-                } else if b > at {
-                    Some(((b - 1, e - 1), o))
-                } else {
-                    None
-                }
-            })
-            .collect();
         if self.cursor > at {
             self.cursor -= 1;
         }
+    }
+
+    fn reshape_overrides(&mut self, lo: usize, hi: usize, delta: isize) {
+        let shift = |(b, e): (usize, usize)| {
+            (
+                b.checked_add_signed(delta).unwrap(),
+                e.checked_add_signed(delta).unwrap(),
+            )
+        };
+        for ((b, e), o) in std::mem::take(&mut self.overrides) {
+            if e <= lo {
+                self.overrides.insert((b, e), o);
+            } else if b >= hi {
+                self.overrides.insert(shift((b, e)), o);
+            } else {
+                for (r, part) in self.split_override(b, e, &o, lo, hi) {
+                    let r = if r.0 >= hi { shift(r) } else { r };
+                    self.overrides.insert(r, part);
+                }
+            }
+        }
+    }
+
+    fn split_override(
+        &self,
+        b: usize,
+        e: usize,
+        o: &Override,
+        lo: usize,
+        hi: usize,
+    ) -> Vec<((usize, usize), Override)> {
+        let parts: Vec<&Span> = self
+            .spans
+            .iter()
+            .filter(|sp| sp.start >= b && sp.end <= e)
+            .collect();
+        let chars: Vec<char> = o.text.chars().collect();
+        let tiles = parts.first().is_some_and(|p| p.start == b)
+            && parts.last().is_some_and(|p| p.end == e)
+            && parts
+                .iter()
+                .all(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)));
+        if !tiles || chars.len() != parts.len() {
+            return Vec::new();
+        }
+        let left = parts.iter().take_while(|sp| sp.end <= lo).count();
+        let right = parts
+            .iter()
+            .position(|sp| sp.start >= hi)
+            .unwrap_or(parts.len());
+        let piece = |text: &[char]| Override {
+            text: text.iter().collect(),
+            ..o.clone()
+        };
+        let mut out = Vec::new();
+        if left > 0 {
+            out.push(((b, parts[left - 1].end), piece(&chars[..left])));
+        }
+        if right < parts.len() {
+            out.push(((parts[right].start, e), piece(&chars[right..])));
+        }
+        out
     }
 
     fn prev_stop(&self) -> usize {
@@ -199,6 +257,72 @@ impl CtxState {
             .find(|&&p| p > self.cursor)
             .copied()
             .unwrap_or(self.raw.len())
+    }
+
+    fn locks(&self, include_auto: bool) -> Vec<Lock> {
+        self.overrides
+            .iter()
+            .filter(|(_, o)| include_auto || o.locked)
+            .map(|(&(b, e), o)| Lock {
+                raw: b..e,
+                text: o.text.clone(),
+            })
+            .collect()
+    }
+
+    fn clear_overlapping(&mut self, r: &Range<usize>, keep_locked: bool) {
+        self.overrides
+            .retain(|&(b, e), o| !overlaps(&(b..e), r) || (keep_locked && o.locked));
+    }
+
+    fn zh_spans(&self) -> impl Iterator<Item = &Span> {
+        self.spans
+            .iter()
+            .filter(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)))
+    }
+
+    fn cand_anchor(&self) -> Option<usize> {
+        self.zh_spans()
+            .find(|sp| sp.end == self.cursor)
+            .or_else(|| self.zh_spans().find(|sp| sp.start == self.cursor))
+            .map(|sp| sp.end)
+    }
+
+    fn zhuyin_of(&self, r: &Range<usize>) -> String {
+        self.spans
+            .iter()
+            .filter(|sp| sp.start >= r.start && sp.end <= r.end)
+            .filter_map(|sp| match &sp.kind {
+                SpanKind::Zhuyin(y) => Some(y.to_string()),
+                SpanKind::English(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn bind_into_word(&self, c: &Candidate) -> (Range<usize>, String) {
+        let fallback = (c.raw.clone(), c.text.clone());
+        let Some(g) = self.segments.iter().find(|g| {
+            g.kind == SegKind::Zh
+                && !g.pending
+                && g.raw.start <= c.raw.start
+                && c.raw.end <= g.raw.end
+                && g.raw != c.raw
+        }) else {
+            return fallback;
+        };
+        let chars: Vec<char> = g.text.chars().collect();
+        if chars.len() != g.syllables.len() || c.text.chars().count() != c.syllables {
+            return fallback;
+        }
+        let off = self
+            .zh_spans()
+            .filter(|sp| sp.start >= g.raw.start && sp.end <= c.raw.start)
+            .count();
+        let mut text: String = chars[..off].iter().collect();
+        text.push_str(&c.text);
+        text.extend(&chars[off + c.syllables..]);
+        (g.raw.clone(), text)
     }
 
     fn seg_before_cursor(&self, pred: impl Fn(&Segment) -> bool) -> Option<usize> {
@@ -302,8 +426,10 @@ impl Engine {
 
     fn state_mut(&mut self, ctx: CtxId) -> &mut CtxState {
         let cc = self.cfg.context_chars;
+        let dc = &self.cfg.decode;
         self.ctxs.entry(ctx).or_insert_with(|| CtxState {
             context: ContextBuffer::new(cc),
+            decoder: Decoder::new(dc.clone()),
             ..Default::default()
         })
     }
@@ -372,26 +498,30 @@ impl Engine {
                 return eat(self.render(ctx));
             }
             NamedKey::Backspace => {
-                if let Some((range, original)) = s.last_auto.take() {
-                    let from = s
-                        .overrides
-                        .get(&(range.start, range.end))
-                        .map(|o| o.text.clone())
-                        .unwrap_or_default();
-                    s.overrides.insert(
-                        (range.start, range.end),
-                        Override {
-                            text: original.clone(),
-                            locked: true,
-                            auto: false,
-                        },
-                    );
+                if let Some(edit) = s.last_auto.take() {
+                    let from: String = edit
+                        .added
+                        .iter()
+                        .filter_map(|r| s.overrides.remove(&(r.start, r.end)))
+                        .map(|o| o.text)
+                        .collect();
+                    let to: String = edit.original.iter().map(|(_, t)| t.as_str()).collect();
+                    for (r, text) in edit.original {
+                        s.overrides.insert(
+                            (r.start, r.end),
+                            Override {
+                                text,
+                                locked: true,
+                                auto: false,
+                            },
+                        );
+                    }
                     let (program, record) = s.meta();
                     self.effects.push(Effect::AutoCorrectionReverted {
                         ctx,
                         program,
                         from,
-                        to: original,
+                        to,
                         record,
                     });
                 } else if s.cursor > 0 {
@@ -412,17 +542,7 @@ impl Engine {
                 return eat(self.changed(ctx));
             }
             NamedKey::Tab => return eat(self.toggle_lang(ctx)),
-            NamedKey::Down => {
-                if let Some(i) =
-                    s.seg_before_cursor(|g| g.kind == SegKind::Zh && !g.alternatives.is_empty())
-                {
-                    s.cand = Some(CandMode {
-                        seg: i,
-                        selected: 0,
-                    });
-                }
-                return eat(self.render(ctx));
-            }
+            NamedKey::Down => return eat(self.open_cands(ctx)),
             NamedKey::Right if s.at_end() && s.ghost.is_some() => {
                 let ghost = s.ghost.take();
                 return eat(self.commit(ctx, ghost));
@@ -475,12 +595,28 @@ impl Engine {
         eat(self.changed(ctx))
     }
 
-    fn cand_key(&mut self, ctx: CtxId, key: KeyEvent) -> Response {
-        let page = self.cfg.page_size;
+    fn cands_at_cursor(s: &CtxState, lex: &dyn Lexicon) -> Vec<Candidate> {
+        s.cand_anchor()
+            .map(|end| s.decoder.candidates_ending_at(&s.spans, lex, end))
+            .unwrap_or_default()
+    }
+
+    fn open_cands(&mut self, ctx: CtxId) -> Vec<Action> {
         let s = self.ctxs.get_mut(&ctx).unwrap();
-        let cm = s.cand.clone().unwrap();
-        let n_alts = s.segments.get(cm.seg).map_or(0, |g| g.alternatives.len());
-        let choose = |idx: usize| Some(idx).filter(|&i| i < n_alts);
+        let items = Self::cands_at_cursor(s, &*self.lex);
+        if !items.is_empty() {
+            s.cand = Some(CandMode { items, selected: 0 });
+        }
+        self.render(ctx)
+    }
+
+    fn cand_key(&mut self, ctx: CtxId, key: KeyEvent) -> Response {
+        let page = self.cfg.page_size.max(1);
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let Some(cm) = s.cand.as_mut() else {
+            return eat(vec![]);
+        };
+        let last = cm.items.len().saturating_sub(1);
 
         let pick = match (key.named, key.ch) {
             (NamedKey::Escape, _) => {
@@ -488,71 +624,66 @@ impl Engine {
                 return eat(self.render(ctx));
             }
             (NamedKey::Down, _) => {
-                s.cand.as_mut().unwrap().selected = (cm.selected + 1).min(n_alts.saturating_sub(1));
+                cm.selected = (cm.selected + 1).min(last);
                 return eat(self.render(ctx));
             }
             (NamedKey::Up, _) => {
-                s.cand.as_mut().unwrap().selected = cm.selected.saturating_sub(1);
+                cm.selected = cm.selected.saturating_sub(1);
+                return eat(self.render(ctx));
+            }
+            (NamedKey::PageDown, _) => {
+                cm.selected = ((cm.selected / page + 1) * page).min(last);
+                return eat(self.render(ctx));
+            }
+            (NamedKey::PageUp, _) => {
+                cm.selected = (cm.selected / page).saturating_sub(1) * page;
                 return eat(self.render(ctx));
             }
             (NamedKey::Left | NamedKey::Right, _) => {
-                let next = if key.named == NamedKey::Left {
-                    s.segments[..cm.seg]
-                        .iter()
-                        .rposition(|g| g.kind == SegKind::Zh)
+                s.cursor = if key.named == NamedKey::Left {
+                    s.prev_stop()
                 } else {
-                    s.segments
-                        .iter()
-                        .skip(cm.seg + 1)
-                        .position(|g| g.kind == SegKind::Zh)
-                        .map(|p| p + cm.seg + 1)
+                    s.next_stop()
                 };
-                if let Some(i) = next {
-                    s.cand = Some(CandMode {
-                        seg: i,
-                        selected: 0,
-                    });
-                }
+                let items = Self::cands_at_cursor(s, &*self.lex);
+                s.cand = (!items.is_empty()).then_some(CandMode { items, selected: 0 });
                 return eat(self.render(ctx));
             }
-            (NamedKey::Enter, _) | (NamedKey::None, Some(' ')) => choose(cm.selected),
+            (NamedKey::Enter, _) | (NamedKey::None, Some(' ')) => {
+                cm.items.get(cm.selected).cloned()
+            }
             (NamedKey::None, Some(c @ '1'..='9')) => {
                 let base = cm.selected / page * page;
-                choose(base + (c as usize - '1' as usize))
+                cm.items.get(base + (c as usize - '1' as usize)).cloned()
             }
             _ => None,
         };
 
-        if let Some(idx) = pick {
-            let seg = &s.segments[cm.seg];
-            let chosen = seg.alternatives[idx].clone();
-            let zhuyin = seg
-                .syllables
-                .iter()
-                .map(|y| y.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            s.overrides.insert(
-                (seg.raw.start, seg.raw.end),
-                Override {
-                    text: chosen.clone(),
-                    locked: true,
-                    auto: false,
-                },
-            );
-            s.cand = None;
-            s.last_auto = None;
-            let (program, record) = s.meta();
-            self.effects.push(Effect::CandidateChosen {
-                ctx,
-                program,
-                zhuyin,
-                chosen,
-                record,
-            });
-            return eat(self.changed(ctx));
-        }
-        eat(vec![])
+        let Some(c) = pick else {
+            return eat(vec![]);
+        };
+        let (range, text) = s.bind_into_word(&c);
+        s.clear_overlapping(&range, false);
+        s.overrides.insert(
+            (range.start, range.end),
+            Override {
+                text,
+                locked: true,
+                auto: false,
+            },
+        );
+        s.cand = None;
+        s.last_auto = None;
+        let zhuyin = s.zhuyin_of(&c.raw);
+        let (program, record) = s.meta();
+        self.effects.push(Effect::CandidateChosen {
+            ctx,
+            program,
+            zhuyin,
+            chosen: c.text,
+            record,
+        });
+        eat(self.changed(ctx))
     }
 
     fn toggle_lang(&mut self, ctx: CtxId) -> Vec<Action> {
@@ -562,18 +693,27 @@ impl Engine {
         };
         let target = s.segments[i].clone();
         let to_english = target.kind == SegKind::Zh;
+        let mut range = target.raw.clone();
+        let forced_en = |k: &RawKey| k.hint == LangHint::En;
+        if !to_english && s.raw[range.clone()].iter().all(forced_en) {
+            while range.start > 0 && forced_en(&s.raw[range.start - 1]) {
+                range.start -= 1;
+            }
+            while range.end < s.raw.len() && forced_en(&s.raw[range.end]) {
+                range.end += 1;
+            }
+        }
         let hint = if to_english {
             LangHint::En
         } else {
             LangHint::Zh
         };
-        for k in &mut s.raw[target.raw.clone()] {
+        for k in &mut s.raw[range.clone()] {
             k.hint = hint;
         }
-        s.overrides
-            .retain(|(b, e), _| *e <= target.raw.start || *b >= target.raw.end);
+        s.clear_overlapping(&range, false);
         s.last_auto = None;
-        let raw: String = s.raw[target.raw.clone()].iter().map(|k| k.ch).collect();
+        let raw: String = s.raw[range].iter().map(|k| k.ch).collect();
         let (program, record) = s.meta();
         self.effects.push(Effect::LangToggled {
             ctx,
@@ -605,15 +745,7 @@ impl Engine {
         costs: &Costs,
     ) {
         let spans = segment(&s.raw, km, en, costs);
-        let locks: Vec<Lock> = s
-            .overrides
-            .iter()
-            .filter(|(_, o)| o.locked)
-            .map(|(&(b, e), o)| Lock {
-                raw: b..e,
-                text: o.text.clone(),
-            })
-            .collect();
+        let locks = s.locks(true);
         let mut segs = s.decoder.decode(&spans, lex, &locks);
         for g in &mut segs {
             if let Some(o) = s.overrides.get(&(g.raw.start, g.raw.end)) {
@@ -636,11 +768,14 @@ impl Engine {
         }
         s.stops = (0..=n).filter(|&i| !inside[i]).collect();
         s.cursor = s.cursor.min(n);
+        s.spans = spans;
 
-        if let Some(c) = &mut s.cand {
-            match s.segments.get(c.seg) {
-                Some(g) if g.kind == SegKind::Zh && !g.alternatives.is_empty() => {
-                    c.selected = c.selected.min(g.alternatives.len() - 1);
+        if s.cand.is_some() {
+            let items = Self::cands_at_cursor(s, lex);
+            match &mut s.cand {
+                Some(c) if !items.is_empty() => {
+                    c.selected = c.selected.min(items.len() - 1);
+                    c.items = items;
                 }
                 _ => s.cand = None,
             }
@@ -648,38 +783,38 @@ impl Engine {
     }
 
     fn make_job(ctx: CtxId, s: &mut CtxState, lex: &dyn Lexicon, max: usize) -> LlmJob {
-        let parts: Vec<String> = s.segments.iter().map(|g| s.seg_text(g)).collect();
-
-        let mut edits: Vec<(f32, usize, &str)> = Vec::new();
-        for (i, g) in s.segments.iter().enumerate() {
-            if g.kind != SegKind::Zh || g.locked || g.pending {
-                continue;
-            }
-            let entries = lex.lookup(&g.syllables);
-            let cost_of = |t: &str| entries.iter().find(|e| e.text == t).map(|e| e.cost);
-            let current = cost_of(&g.text);
-            for (rank, alt) in g.alternatives.iter().enumerate() {
-                if *alt == g.text {
+        let mut candidates = vec![s.text()];
+        let mut job_alts = vec![None];
+        if max > 1 {
+            let pending: Vec<(&Range<usize>, &str)> = s
+                .segments
+                .iter()
+                .filter(|g| g.pending)
+                .map(|g| (&g.raw, g.text.as_str()))
+                .collect();
+            for sent in s.decoder.nbest(&s.spans, lex, &s.locks(false), max * 2) {
+                if candidates.len() >= max {
+                    break;
+                }
+                let keeps_pending = sent
+                    .iter()
+                    .filter(|g| g.pending)
+                    .all(|g| pending.contains(&(&g.raw, g.text.as_str())));
+                if !keeps_pending {
                     continue;
                 }
-                let delta = match (cost_of(alt), current) {
-                    (Some(a), Some(c)) => a - c,
-                    _ => rank as f32,
-                };
-                edits.push((delta, i, alt));
+                let text: String = sent.iter().map(|g| s.seg_text(g)).collect();
+                if candidates.contains(&text) {
+                    continue;
+                }
+                candidates.push(text);
+                job_alts.push(Some(
+                    sent.iter()
+                        .filter(|g| g.kind == SegKind::Zh && !g.pending && !g.locked)
+                        .map(|g| (g.raw.clone(), g.text.clone()))
+                        .collect(),
+                ));
             }
-        }
-        edits.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
-
-        let mut candidates = vec![parts.concat()];
-        let mut job_alts = vec![None];
-        for (_, i, alt) in edits.into_iter().take(max.saturating_sub(1)) {
-            let mut sentence = String::new();
-            for (j, p) in parts.iter().enumerate() {
-                sentence.push_str(if j == i { alt } else { p });
-            }
-            candidates.push(sentence);
-            job_alts.push(Some((s.segments[i].raw.clone(), alt.to_owned())));
         }
         s.job_alts = job_alts;
 
@@ -698,28 +833,42 @@ impl Engine {
             return None;
         }
         let mut changed = false;
-        if let Some(Some((range, alt))) = res
+        if let Some(Some(chosen)) = res
             .best
             .filter(|&b| b > 0)
             .and_then(|b| s.job_alts.get(b).cloned())
         {
-            let key = (range.start, range.end);
-            if !s.overrides.get(&key).is_some_and(|o| o.locked) {
-                let original = s
+            let diffs: Vec<(Range<usize>, String)> = chosen
+                .into_iter()
+                .filter(|(r, t)| !s.segments.iter().any(|g| g.raw == *r && g.text == *t))
+                .filter(|(r, _)| {
+                    !s.overrides
+                        .iter()
+                        .any(|(&(b, e), o)| o.locked && overlaps(&(b..e), r))
+                })
+                .collect();
+            if !diffs.is_empty() {
+                let original: Vec<(Range<usize>, String)> = s
                     .segments
                     .iter()
-                    .find(|g| g.raw == range)
-                    .map(|g| g.text.clone())
-                    .unwrap_or_default();
-                s.overrides.insert(
-                    key,
-                    Override {
-                        text: alt,
-                        locked: false,
-                        auto: true,
-                    },
-                );
-                s.last_auto = Some((range, original));
+                    .filter(|g| diffs.iter().any(|(r, _)| overlaps(&g.raw, r)))
+                    .map(|g| (g.raw.clone(), g.text.clone()))
+                    .collect();
+                for (r, text) in &diffs {
+                    s.clear_overlapping(r, true);
+                    s.overrides.insert(
+                        (r.start, r.end),
+                        Override {
+                            text: text.clone(),
+                            locked: false,
+                            auto: true,
+                        },
+                    );
+                }
+                s.last_auto = Some(AutoEdit {
+                    added: diffs.into_iter().map(|(r, _)| r).collect(),
+                    original,
+                });
                 changed = true;
             }
         }
@@ -740,14 +889,15 @@ impl Engine {
         let Some(s) = self.ctxs.get(&ctx) else {
             return vec![];
         };
+        let selected = s.cand.as_ref().and_then(|c| c.items.get(c.selected));
         let mut segments = Vec::new();
         let mut cursor = 0usize;
-        for (i, g) in s.segments.iter().enumerate() {
+        for g in &s.segments {
             let mut st = style::UNDERLINE;
             if g.auto_corrected {
                 st |= style::AUTO_CORRECTED;
             }
-            if s.cand.as_ref().is_some_and(|c| c.seg == i) {
+            if selected.is_some_and(|c| overlaps(&g.raw, &c.raw)) {
                 st |= style::HIGHLIGHT;
             }
             let text = s.seg_text(g);
@@ -767,20 +917,17 @@ impl Engine {
                 style: style::GHOST,
             });
         }
-        let open = s
-            .cand
-            .as_ref()
-            .and_then(|c| Some((c, s.segments.get(c.seg)?)));
-        let cands = match open {
-            Some((c, g)) => {
-                let base = c.selected / self.cfg.page_size * self.cfg.page_size;
+        let page = self.cfg.page_size.max(1);
+        let cands = match &s.cand {
+            Some(c) => {
+                let base = c.selected / page * page;
                 Action::Candidates {
-                    items: g
-                        .alternatives
+                    items: c
+                        .items
                         .iter()
                         .skip(base)
-                        .take(self.cfg.page_size)
-                        .cloned()
+                        .take(page)
+                        .map(|x| x.text.clone())
                         .collect(),
                     selected: (c.selected - base) as u32,
                 }
@@ -863,6 +1010,7 @@ impl Engine {
         s.raw.clear();
         s.cursor = 0;
         s.stops.clear();
+        s.spans.clear();
         s.overrides.clear();
         s.segments.clear();
         s.cand = None;
@@ -1185,10 +1333,13 @@ mod tests {
     }
 
     #[test]
-    fn llm_candidates_rank_single_word_edits_by_cost() {
+    fn llm_candidates_are_whole_sentence_nbest() {
         let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
         type_str(&mut e, "su3cl3");
-        assert_eq!(last_job(&mut e).candidates, ["你好", "妳好", "你郝"]);
+        assert_eq!(
+            last_job(&mut e).candidates,
+            ["你好", "妳好", "你郝", "妳郝"]
+        );
     }
 
     #[test]
@@ -1202,5 +1353,152 @@ mod tests {
         );
         type_str(&mut e, "su3cl3");
         assert_eq!(last_job(&mut e).candidates, ["你好", "妳好"]);
+    }
+    const LEX_WORD: &str =
+        "天氣\tㄊㄧㄢ ㄑㄧˋ\t50\n天\tㄊㄧㄢ\t10\n添\tㄊㄧㄢ\t5\n氣\tㄑㄧˋ\t10\n器\tㄑㄧˋ\t5\n";
+
+    fn segment_texts(e: &Engine) -> Vec<String> {
+        e.ctxs[&CTX]
+            .segments
+            .iter()
+            .map(|g| g.text.clone())
+            .collect()
+    }
+
+    fn candidate_items(r: &Response) -> Vec<String> {
+        r.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Candidates { items, .. } => Some(items.clone()),
+                _ => None,
+            })
+            .expect("沒有 Candidates")
+    }
+
+    #[test]
+    fn segment_penalty_groups_characters_into_words() {
+        let src = format!("{LEX_SPLIT}你好\tㄋㄧˇ ㄏㄠˇ\t3\n");
+        let mut e = engine_with(&src, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        assert_eq!(segment_texts(&e), ["你好"]);
+
+        let mut flat = engine_with(
+            &src,
+            EngineConfig {
+                decode: DecodeConfig::default(),
+                ..EngineConfig::default()
+            },
+        );
+        type_str(&mut flat, "su3cl3");
+        assert_eq!(segment_texts(&flat), ["你", "好"]);
+    }
+
+    #[test]
+    fn candidate_window_lists_words_ending_at_cursor() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        assert_eq!(segment_texts(&e), ["天氣"]);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["天氣", "氣", "器"]);
+        named(&mut e, NamedKey::Escape);
+        named(&mut e, NamedKey::Left);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["天", "添"]);
+    }
+
+    #[test]
+    fn editing_one_char_keeps_word_bound() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(segment_texts(&e), ["添氣"]);
+        assert!(e.ctxs[&CTX].segments[0].locked);
+
+        named(&mut e, NamedKey::End);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('3'));
+        assert_eq!(segment_texts(&e), ["添器"]);
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::CandidateChosen { zhuyin, chosen, .. } if zhuyin == "ㄑㄧˋ" && chosen == "器"
+        )));
+    }
+
+    #[test]
+    fn candidate_window_follows_cursor_with_arrows() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Down);
+        let r = named(&mut e, NamedKey::Left);
+        assert_eq!(candidate_items(&r), ["天", "添"]);
+    }
+
+    #[test]
+    fn llm_can_change_several_words_and_backspace_reverts_all() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        let job = last_job(&mut e);
+        let best = job.candidates.iter().position(|c| c == "妳郝");
+        let res = LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        assert_eq!(e.composition(CTX), "妳郝");
+
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你好");
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::AutoCorrectionReverted { from, to, .. } if from == "妳郝" && to == "你好"
+        )));
+    }
+
+    #[test]
+    fn llm_candidates_keep_locked_words() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        type_str(&mut e, "cl3");
+        assert_eq!(last_job(&mut e).candidates, ["妳好", "妳郝"]);
+    }
+
+    #[test]
+    fn inserting_inside_a_bound_word_keeps_both_halves() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(segment_texts(&e), ["添氣"]);
+        type_str(&mut e, "wu0 ");
+        assert_eq!(e.composition(CTX), "添天氣");
+        assert!(e.ctxs[&CTX].segments[0].locked);
+    }
+
+    #[test]
+    fn deleting_inside_a_bound_word_keeps_the_rest() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        named(&mut e, NamedKey::End);
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "添fu");
+        assert!(e.ctxs[&CTX].segments[0].locked);
+    }
+
+    #[test]
+    fn toggling_back_to_chinese_covers_the_whole_toggled_run() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "su3");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "你");
     }
 }
