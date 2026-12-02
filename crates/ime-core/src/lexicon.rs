@@ -1,5 +1,5 @@
 use crate::syllable::{Syllable, Tone};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 const PENDING_PENALTY: f32 = 0.3;
@@ -53,7 +53,9 @@ fn parse_row(line_no: usize, line: &str) -> Result<(&str, Vec<Syllable>, f64), L
     let zhuyin = cols.next().ok_or_else(|| bad(line_no, "缺少注音欄"))?;
     let syls = zhuyin
         .split_whitespace()
-        .map(Syllable::parse)
+        .map(|s| {
+            Syllable::parse(s).map(|y| if y.is_pending() { y.with_tone(Tone::T1) } else { y })
+        })
         .collect::<Option<Vec<_>>>()
         .filter(|v| !v.is_empty())
         .ok_or_else(|| bad(line_no, "注音音節無效"))?;
@@ -70,11 +72,16 @@ fn parse_row(line_no: usize, line: &str) -> Result<(&str, Vec<Syllable>, f64), L
 pub trait Lexicon: Send + Sync {
     fn lookup(&self, syls: &[Syllable]) -> Vec<Entry>;
     fn max_word_len(&self) -> usize;
+
+    fn has_prefix(&self, _syls: &[Syllable]) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct MemLexicon {
     map: HashMap<Box<[Syllable]>, Vec<Entry>>,
+    prefixes: HashSet<Box<[Syllable]>>,
     max_len: usize,
     boost: HashMap<String, f32>,
 }
@@ -94,10 +101,14 @@ impl MemLexicon {
     fn build(counts: HashMap<(Box<[Syllable]>, String), f64>) -> Self {
         let total: f64 = counts.values().sum();
         let mut map: HashMap<Box<[Syllable]>, Vec<Entry>> = HashMap::new();
+        let mut prefixes: HashSet<Box<[Syllable]>> = HashSet::new();
         let mut max_len = 0;
 
         for ((syls, text), freq) in counts {
             max_len = max_len.max(syls.len());
+            for i in 1..=syls.len() {
+                prefixes.insert(syls[..i].into());
+            }
             let cost = (total / freq).ln() as f32;
             map.entry(syls).or_default().push(Entry { text, cost });
         }
@@ -106,6 +117,7 @@ impl MemLexicon {
         }
         MemLexicon {
             map,
+            prefixes,
             max_len,
             boost: HashMap::new(),
         }
@@ -169,6 +181,21 @@ impl Lexicon for MemLexicon {
     fn max_word_len(&self) -> usize {
         self.max_len.max(1)
     }
+
+    fn has_prefix(&self, syls: &[Syllable]) -> bool {
+        let Some(last) = syls.last() else {
+            return true;
+        };
+        if !last.is_pending() {
+            return self.prefixes.contains(syls);
+        }
+        let mut buf = syls.to_vec();
+        let n = buf.len();
+        Tone::ALL.into_iter().any(|t| {
+            buf[n - 1] = last.with_tone(t);
+            self.prefixes.contains(buf.as_slice())
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -202,7 +229,6 @@ impl EnglishLexicon {
         Ok(EnglishLexicon { words })
     }
 
-    /// 不分大小寫查詢。全部是小寫時直接查表，不配置新字串。
     pub fn contains(&self, w: &str) -> bool {
         if w.chars().any(char::is_uppercase) {
             self.words.contains_key(&w.to_lowercase())
@@ -234,6 +260,26 @@ mod tests {
 
     fn texts(v: &[Entry]) -> Vec<&str> {
         v.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn has_prefix_matches_word_starts() {
+        let lex = MemLexicon::from_tsv("甲乙丙\tㄐㄧㄚˇ ㄧˇ ㄅㄧㄥˇ\t1\n").unwrap();
+        assert!(lex.has_prefix(&syls("ㄐㄧㄚˇ")));
+        assert!(lex.has_prefix(&syls("ㄐㄧㄚˇ ㄧˇ")));
+        assert!(lex.has_prefix(&syls("ㄐㄧㄚˇ ㄧˇ ㄅㄧㄥˇ")));
+        assert!(!lex.has_prefix(&syls("ㄧˇ")));
+        assert!(!lex.has_prefix(&syls("ㄐㄧㄚˇ ㄧˇ ㄅㄧㄥˇ ㄅㄧㄥˇ")));
+        assert!(lex.has_prefix(&[syl("ㄐㄧㄚˇ"), syl("ㄧ")]));
+        assert!(!MemLexicon::default().has_prefix(&syls("ㄐㄧㄚˇ")));
+    }
+
+    #[test]
+    fn entries_without_tone_mark_are_first_tone() {
+        let lex = MemLexicon::from_tsv("天\tㄊㄧㄢ\t1\n").unwrap();
+        assert_eq!(texts(&lex.lookup(&syls("ㄊㄧㄢˉ"))), vec!["天"]);
+        assert_eq!(texts(&lex.lookup(&syls("ㄊㄧㄢ"))), vec!["天"]);
+        assert!(lex.lookup(&syls("ㄊㄧㄢˊ")).is_empty());
     }
 
     #[test]
