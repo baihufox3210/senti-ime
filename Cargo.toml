@@ -20,6 +20,8 @@ ime-core = { path = "crates/ime-core" }
 ime-predictor = { path = "crates/ime-predictor" }
 ime-history = { path = "crates/ime-history" }
 ime-platform = { path = "crates/ime-platform" }
+getrandom = "0.3"
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [profile.release]
 lto = true
