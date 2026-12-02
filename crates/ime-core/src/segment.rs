@@ -115,11 +115,26 @@ impl Lattice {
                 debug_assert!(false, "位置 {pos} 不可達");
                 break;
             };
-            out.push(Span {
-                start: s.prev,
-                end: pos,
-                kind,
-            });
+            match kind {
+                SpanKind::English(mut word) if word.len() > 1 && word.ends_with(' ') => {
+                    word.pop();
+                    out.push(Span {
+                        start: pos - 1,
+                        end: pos,
+                        kind: SpanKind::English(" ".into()),
+                    });
+                    out.push(Span {
+                        start: s.prev,
+                        end: pos - 1,
+                        kind: SpanKind::English(word),
+                    });
+                }
+                kind => out.push(Span {
+                    start: s.prev,
+                    end: pos,
+                    kind,
+                }),
+            }
             pos = s.prev;
         }
         out.reverse();
@@ -305,11 +320,19 @@ mod tests {
     }
 
     #[test]
-    fn word_followed_by_space_absorbs_the_space() {
+    fn space_after_word_is_its_own_span() {
         let lex = EnglishLexicon::from_list("hello\t5\nworld\t5\n").unwrap();
         let spans = seg(&keys("hello world", LangHint::En), &lex);
-        assert_eq!(texts(&spans), vec!["hello ", "world"]);
+        assert_eq!(texts(&spans), vec!["hello", " ", "world"]);
         assert_covers(&spans, 11);
+    }
+
+    #[test]
+    fn space_after_word_is_not_read_as_first_tone() {
+        let lex = EnglishLexicon::from_list("go\t5\n").unwrap();
+        let spans = seg(&keys("go home", LangHint::Auto), &lex);
+        assert_eq!(texts(&spans)[..2], ["go", " "]);
+        assert_covers(&spans, 7);
     }
 
     #[test]

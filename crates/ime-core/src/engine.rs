@@ -688,7 +688,7 @@ impl Engine {
 
     fn toggle_lang(&mut self, ctx: CtxId) -> Vec<Action> {
         let s = self.ctxs.get_mut(&ctx).unwrap();
-        let Some(i) = s.seg_before_cursor(|_| true) else {
+        let Some(i) = s.seg_before_cursor(|g| !g.text.trim().is_empty()) else {
             return vec![];
         };
         let target = s.segments[i].clone();
@@ -1500,5 +1500,15 @@ mod tests {
         assert_eq!(e.composition(CTX), "su3");
         named(&mut e, NamedKey::Tab);
         assert_eq!(e.composition(CTX), "你");
+    }
+
+    #[test]
+    fn tab_skips_trailing_space_and_toggles_the_word() {
+        let mut e = engine_with(LEX, EngineConfig::default());
+        type_str(&mut e, "su3 ");
+        let before = e.composition(CTX);
+        named(&mut e, NamedKey::Tab);
+        assert_ne!(e.composition(CTX), before);
+        assert!(e.composition(CTX).starts_with("su3"));
     }
 }
