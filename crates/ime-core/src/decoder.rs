@@ -464,6 +464,34 @@ fn map_locks(items: &[(Syllable, usize, usize)], locks: &[Lock]) -> Vec<RunLock>
     kept
 }
 
+pub fn split_words(segments: &[Segment], text: &str) -> Option<Vec<String>> {
+    let mut chars = text.chars();
+    let mut words = Vec::new();
+    for g in segments {
+        match g.kind {
+            SegKind::Zh => {
+                if g.pending {
+                    return None;
+                }
+                let n = g.syllables.len();
+                let word: String = chars.by_ref().take(n).collect();
+                if word.chars().count() != n || word.chars().any(|c| c.is_ascii()) {
+                    return None;
+                }
+                words.push(word);
+            }
+            SegKind::En => {
+                let n = g.text.chars().count();
+                let word: String = chars.by_ref().take(n).collect();
+                if word != g.text {
+                    return None;
+                }
+            }
+        }
+    }
+    chars.next().is_none().then_some(words)
+}
+
 struct Path {
     cost: f32,
     segments: Vec<Segment>,
@@ -1212,5 +1240,35 @@ mod tests {
             .collect();
         assert_eq!(first, ["天"]);
         assert!(d.candidates_ending_at(&spans, &lex, 5).is_empty());
+    }
+
+    #[test]
+    fn split_words_follows_segment_boundaries_of_committed_text() {
+        let lex = lex("天氣\tㄊㄧㄢ ㄑㄧˋ\t50\n很\tㄏㄣˇ\t10\n好\tㄏㄠˇ\t10\n");
+        let segs = decode(&zh_run(&["ㄊㄧㄢˉ", "ㄑㄧˋ", "ㄏㄣˇ", "ㄏㄠˇ"]), &lex);
+        assert_eq!(texts(&segs), ["天氣", "很", "好"]);
+        assert_eq!(
+            split_words(&segs, "添器很好"),
+            Some(vec!["添器".into(), "很".into(), "好".into()])
+        );
+    }
+
+    #[test]
+    fn split_words_skips_english_and_rejects_mismatches() {
+        let lex = lex(SPLIT);
+        let mut spans = zh_run(&["ㄋㄧˇ"]);
+        spans.push(Span {
+            start: 1,
+            end: 3,
+            kind: SpanKind::English("hi".into()),
+        });
+        let segs = decode(&spans, &lex);
+        assert_eq!(split_words(&segs, "妳hi"), Some(vec!["妳".into()]));
+        assert_eq!(split_words(&segs, "妳yo"), None);
+        assert_eq!(split_words(&segs, "妳hi！"), None);
+        assert_eq!(split_words(&segs, "su3hi"), None);
+
+        let pending = decode(&zh_run(&["ㄋㄧ"]), &lex);
+        assert_eq!(split_words(&pending, "你"), None);
     }
 }
