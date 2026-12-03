@@ -1,0 +1,51 @@
+pkgname=senti-ime
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Chinese-English zhuyin input method for fcitx5 with an on-device language model'
+arch=('x86_64')
+url='https://github.com/baihufox3210/senti-ime'
+license=('MIT OR Apache-2.0' 'LGPL-2.1-or-later' 'Apache-2.0')
+depends=('fcitx5' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'clang' 'cmake' 'python')
+options=('!lto' '!debug')
+install=senti-ime.install
+
+_chewing=v2026.3.22
+_model_rev=6ab461498e2023f6e3c1baea90a8f0fe38ab64d0
+_model=Qwen3.5-0.8B-Q8_0
+source=("tsi-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/tsi.csv"
+        "word-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/word.csv"
+        "$_model-${_model_rev:0:7}.gguf::https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/$_model_rev/$_model.gguf")
+sha256sums=('c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428'
+            'da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a'
+            '0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c')
+
+_root=$(realpath "$startdir/../..")
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked -p ime-daemon --features llama
+  cmake -B "$srcdir/build-fcitx5" -S shells/fcitx5 \
+    -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$srcdir/build-fcitx5"
+  python3 -I scripts/convert_chewing.py \
+    "$srcdir/tsi-$_chewing.csv" "$srcdir/word-$_chewing.csv" >"$srcdir/lexicon.tsv"
+}
+
+check() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --release --locked --workspace
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 "$srcdir/target/release/senti-ime-daemon" "$pkgdir/usr/bin/senti-ime-daemon"
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build-fcitx5"
+  install -Dm644 dist/systemd/senti-ime-daemon.service \
+    "$pkgdir/usr/lib/systemd/user/senti-ime-daemon.service"
+  install -Dm644 "$srcdir/lexicon.tsv" "$pkgdir/usr/share/senti-ime/lexicon.tsv"
+  install -Dm644 "$srcdir/$_model-${_model_rev:0:7}.gguf" \
+    "$pkgdir/usr/share/senti-ime/models/model.gguf"
+}

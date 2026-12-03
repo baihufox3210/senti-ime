@@ -1,0 +1,11 @@
+post_install() {
+  cat <<'EOF'
+==> 啟用 daemon（每個使用者各自執行一次）：
+      systemctl --user enable --now senti-ime-daemon
+==> 在 fcitx5 設定中加入「Senti 注音」輸入法
+EOF
+}
+
+post_upgrade() {
+  echo '==> 重新啟動 daemon：systemctl --user restart senti-ime-daemon'
+}

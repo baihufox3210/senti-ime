@@ -22,3 +22,9 @@ Thumbs.db
 
 /data/*
 !/data/*.sample.*
+
+/dist/arch/src/
+/dist/arch/pkg/
+/dist/arch/*.pkg.tar.*
+/dist/arch/*.csv
+/dist/arch/*.gguf
