@@ -170,22 +170,18 @@ impl PredictorWorker {
         }
     }
 
+    pub fn handle(&self) -> PredictorHandle {
+        PredictorHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub fn submit(&self, job: LlmJob) {
-        let mut q = self.shared.lock();
-        if q.closed {
-            return;
-        }
-        if q.pending.insert(job.ctx, job.clone()).is_none() {
-            q.order.push(job.ctx);
-        }
-        drop(q);
-        self.shared.ready.notify_one();
+        self.shared.submit(job);
     }
 
     pub fn cancel(&self, ctx: CtxId) {
-        let mut q = self.shared.lock();
-        q.pending.remove(&ctx);
-        q.order.retain(|c| *c != ctx);
+        self.shared.cancel(ctx);
     }
 
     pub fn results(&self) -> &Receiver<LlmResult> {
@@ -197,7 +193,40 @@ impl PredictorWorker {
     }
 }
 
+#[derive(Clone)]
+pub struct PredictorHandle {
+    shared: Arc<Shared>,
+}
+
+impl PredictorHandle {
+    pub fn submit(&self, job: LlmJob) {
+        self.shared.submit(job);
+    }
+
+    pub fn cancel(&self, ctx: CtxId) {
+        self.shared.cancel(ctx);
+    }
+}
+
 impl Shared {
+    fn submit(&self, job: LlmJob) {
+        let mut q = self.lock();
+        if q.closed {
+            return;
+        }
+        if q.pending.insert(job.ctx, job.clone()).is_none() {
+            q.order.push(job.ctx);
+        }
+        drop(q);
+        self.ready.notify_one();
+    }
+
+    fn cancel(&self, ctx: CtxId) {
+        let mut q = self.lock();
+        q.pending.remove(&ctx);
+        q.order.retain(|c| *c != ctx);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -534,5 +563,22 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         drop(worker);
+    }
+
+    #[test]
+    fn handle_submits_from_other_threads() {
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(NullModel),
+            PredictorConfig::default(),
+        ));
+        let handle = worker.handle();
+        std::thread::spawn(move || handle.submit(job(&["a"])))
+            .join()
+            .unwrap();
+        let r = worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!((r.ctx, r.generation), (1, 3));
     }
 }
