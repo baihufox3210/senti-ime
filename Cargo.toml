@@ -28,7 +28,7 @@ libc = "0.2"
 llama-cpp-2 = "0.1.161"
 sha2 = "0.10"
 zeroize = "1"
-keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
 
 [profile.release]
 lto = true
