@@ -129,6 +129,30 @@ pub enum ShellMsg {
     },
 }
 
+impl ShellMsg {
+    pub fn ctx(&self) -> CtxId {
+        match self {
+            ShellMsg::FocusIn { ctx, .. }
+            | ShellMsg::FocusOut { ctx }
+            | ShellMsg::Key { ctx, .. }
+            | ShellMsg::Surrounding { ctx, .. }
+            | ShellMsg::Reset { ctx }
+            | ShellMsg::Destroy { ctx } => *ctx,
+        }
+    }
+
+    pub fn ctx_mut(&mut self) -> &mut CtxId {
+        match self {
+            ShellMsg::FocusIn { ctx, .. }
+            | ShellMsg::FocusOut { ctx }
+            | ShellMsg::Key { ctx, .. }
+            | ShellMsg::Surrounding { ctx, .. }
+            | ShellMsg::Reset { ctx }
+            | ShellMsg::Destroy { ctx } => ctx,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreeditSeg {
     pub text: String,
@@ -165,11 +189,17 @@ pub enum Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtoError {
     /// 欄位讀完前資料就結束了。
-    Truncated { need: usize, have: usize },
+    Truncated {
+        need: usize,
+        have: usize,
+    },
     /// payload 解析完後還有多餘位元組。
     TrailingBytes(usize),
     /// 無法辨識的類型標籤。
-    UnknownTag { field: &'static str, tag: u8 },
+    UnknownTag {
+        field: &'static str,
+        tag: u8,
+    },
     UnknownNamedKey(u32),
     BadUtf8,
     /// 非法的字元碼點（包含 `\0`，因為它與「無字元」的編碼衝突）。
@@ -187,7 +217,10 @@ pub enum ProtoError {
         max: usize,
     },
     /// FrameBuf 暫存超過上限。
-    BufferOverflow { size: usize, max: usize },
+    BufferOverflow {
+        size: usize,
+        max: usize,
+    },
     /// 長度前綴無效，無法再找到下一個 frame 的邊界。
     Poisoned,
 }
@@ -822,11 +855,9 @@ mod tests {
     #[test]
     fn framebuf_poisons_on_oversize_prefix() {
         let mut fb = FrameBuf::default();
-        fb.push(&((MAX_FRAME_LEN + 1) as u32).to_le_bytes()).unwrap();
-        assert!(matches!(
-            fb.pop(),
-            Some(Err(ProtoError::TooLarge { .. }))
-        ));
+        fb.push(&((MAX_FRAME_LEN + 1) as u32).to_le_bytes())
+            .unwrap();
+        assert!(matches!(fb.pop(), Some(Err(ProtoError::TooLarge { .. }))));
         assert!(matches!(fb.pop(), Some(Err(ProtoError::Poisoned))));
         assert_eq!(fb.push(&[0]), Err(ProtoError::Poisoned));
     }
@@ -843,10 +874,7 @@ mod tests {
         .encode()
         .unwrap();
         fb.push(&good).unwrap();
-        assert!(matches!(
-            fb.pop(),
-            Some(Err(ProtoError::UnknownTag { .. }))
-        ));
+        assert!(matches!(fb.pop(), Some(Err(ProtoError::UnknownTag { .. }))));
         assert_eq!(
             fb.pop().unwrap().unwrap(),
             Frame::Push {
@@ -864,5 +892,16 @@ mod tests {
             fb.push(&chunk),
             Err(ProtoError::BufferOverflow { .. })
         ));
+    }
+
+    #[test]
+    fn shell_msg_ctx_can_be_read_and_rewritten() {
+        let mut m = ShellMsg::Key {
+            ctx: 3,
+            key: KeyEvent::char('a'),
+        };
+        assert_eq!(m.ctx(), 3);
+        *m.ctx_mut() = 9;
+        assert_eq!(m.ctx(), 9);
     }
 }
