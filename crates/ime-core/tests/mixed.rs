@@ -179,15 +179,15 @@ fn editing_one_char_keeps_the_word() {
 #[test]
 fn cursor_editing_in_the_middle() {
     let mut e = engine(false);
-    type_str(&mut e, "rup ");
+    type_str(&mut e, "rup cl3");
     named(&mut e, NamedKey::Home);
     type_str(&mut e, "su3");
-    assert_eq!(e.composition(CTX), "你今");
+    assert_eq!(e.composition(CTX), "你今好");
     named(&mut e, NamedKey::Delete);
-    assert_eq!(e.composition(CTX), "你up ");
+    assert_eq!(e.composition(CTX), "你好");
     named(&mut e, NamedKey::End);
     named(&mut e, NamedKey::Backspace);
-    assert_eq!(e.composition(CTX), "你up");
+    assert_eq!(e.composition(CTX), "你");
 }
 
 #[test]

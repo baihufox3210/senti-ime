@@ -179,12 +179,44 @@ impl CtxState {
         self.cursor += 1;
     }
 
-    fn remove_key(&mut self, at: usize) {
-        self.reshape_overrides(at, at + 1, -1);
-        self.raw.remove(at);
-        if self.cursor > at {
-            self.cursor -= 1;
+    fn remove_keys(&mut self, r: Range<usize>) {
+        let n = r.len();
+        self.reshape_overrides(r.start, r.end, -(n as isize));
+        self.raw.drain(r.clone());
+        if self.cursor >= r.end {
+            self.cursor -= n;
+        } else if self.cursor > r.start {
+            self.cursor = r.start;
         }
+    }
+
+    fn shows_char(&self, sp: &Span) -> bool {
+        let SpanKind::Zhuyin(y) = &sp.kind else {
+            return false;
+        };
+        let Some(g) = self
+            .segments
+            .iter()
+            .find(|g| g.raw.start <= sp.start && sp.end <= g.raw.end)
+        else {
+            return false;
+        };
+        if g.locked {
+            return true;
+        }
+        if g.kind != SegKind::Zh || (g.syllables.len() == 1 && g.text == y.to_string()) {
+            return false;
+        }
+        !(g.pending && sp.end == g.raw.end)
+    }
+
+    fn deletion(&self, at: usize, before: bool) -> Range<usize> {
+        self.zh_spans()
+            .find(|sp| if before { sp.end == at } else { sp.start == at })
+            .filter(|sp| self.shows_char(sp))
+            .map_or(if before { at - 1..at } else { at..at + 1 }, |sp| {
+                sp.start..sp.end
+            })
     }
 
     fn reshape_overrides(&mut self, lo: usize, hi: usize, delta: isize) {
@@ -550,8 +582,8 @@ impl Engine {
                         record,
                     });
                 } else if s.cursor > 0 {
-                    let at = s.cursor - 1;
-                    s.remove_key(at);
+                    let r = s.deletion(s.cursor, true);
+                    s.remove_keys(r);
                 } else {
                     return eat(vec![]);
                 }
@@ -562,8 +594,8 @@ impl Engine {
                     return eat(vec![]);
                 }
                 s.last_auto = None;
-                let at = s.cursor;
-                s.remove_key(at);
+                let r = s.deletion(s.cursor, false);
+                s.remove_keys(r);
                 return eat(self.changed(ctx));
             }
             NamedKey::Tab => return eat(self.toggle_lang(ctx)),
@@ -1305,17 +1337,69 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_key_after_cursor() {
+    fn delete_removes_char_after_cursor() {
         let mut e = engine();
         type_str(&mut e, "su3cl3");
         named(&mut e, NamedKey::Home);
-        for _ in 0..3 {
-            named(&mut e, NamedKey::Delete);
-        }
+        named(&mut e, NamedKey::Delete);
         assert_eq!(e.composition(CTX), "好");
         named(&mut e, NamedKey::End);
         assert!(named(&mut e, NamedKey::Delete).handled);
         assert_eq!(e.composition(CTX), "好");
+    }
+
+    #[test]
+    fn backspace_removes_whole_converted_char() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn backspace_removes_single_key_of_pending_syllable() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你c");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn backspace_removes_single_char_of_english_word() {
+        let mut e = engine();
+        type_str(&mut e, "Hello");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "Hell");
+    }
+
+    #[test]
+    fn backspace_in_middle_removes_char_before_cursor() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "好");
+        assert_eq!(e.ctxs[&CTX].cursor, 0);
+    }
+
+    #[test]
+    fn backspace_after_chosen_candidate_removes_it() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        type_str(&mut e, "cl3");
+        assert_eq!(e.composition(CTX), "妳好");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "妳");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "");
     }
 
     #[test]
@@ -1514,7 +1598,7 @@ mod tests {
         press(&mut e, KeyEvent::char('2'));
         named(&mut e, NamedKey::End);
         named(&mut e, NamedKey::Backspace);
-        assert_eq!(e.composition(CTX), "添fu");
+        assert_eq!(e.composition(CTX), "添");
         assert!(e.ctxs[&CTX].segments[0].locked);
     }
 
