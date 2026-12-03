@@ -344,10 +344,12 @@ fn secret_options() -> std::fs::OpenOptions {
     opts
 }
 
+#[cfg(feature = "keyring")]
 pub struct SystemKeyStore {
     service: String,
 }
 
+#[cfg(feature = "keyring")]
 impl SystemKeyStore {
     pub fn new() -> Self {
         Self::with_service(APP)
@@ -360,12 +362,14 @@ impl SystemKeyStore {
     }
 }
 
+#[cfg(feature = "keyring")]
 impl Default for SystemKeyStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "keyring")]
 impl KeyStore for SystemKeyStore {
     fn get_or_create(&self, name: &str) -> io::Result<Key> {
         check_name(name)?;
@@ -543,6 +547,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 1);
     }
 
+    #[cfg(feature = "keyring")]
     #[test]
     #[ignore = "需要可用的系統金鑰庫（Secret Service / Keychain / Credential Manager）"]
     fn system_key_store_round_trip() {

@@ -19,7 +19,7 @@ ime-protocol = { path = "crates/ime-protocol" }
 ime-core = { path = "crates/ime-core" }
 ime-predictor = { path = "crates/ime-predictor" }
 ime-history = { path = "crates/ime-history" }
-ime-platform = { path = "crates/ime-platform" }
+ime-platform = { path = "crates/ime-platform", default-features = false }
 base64 = "0.22"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
