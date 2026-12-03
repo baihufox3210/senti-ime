@@ -47,8 +47,8 @@ pub enum Effect {
     Committed {
         ctx: CtxId,
         program: String,
-        raw: String,
         text: String,
+        words: Vec<String>,
         record: bool,
     },
     CandidateChosen {
@@ -61,7 +61,6 @@ pub enum Effect {
     LangToggled {
         ctx: CtxId,
         program: String,
-        raw: String,
         to_english: bool,
         record: bool,
     },
@@ -126,7 +125,16 @@ impl CtxState {
     }
 
     fn record(&self) -> bool {
-        self.caps & (caps::PASSWORD | caps::SENSITIVE) == 0
+        self.caps & (caps::PASSWORD | caps::SENSITIVE | caps::TERMINAL) == 0
+    }
+
+    fn words(&self, segments: &[Segment]) -> Vec<String> {
+        segments
+            .iter()
+            .filter(|g| g.kind == SegKind::Zh && !g.pending)
+            .map(|g| self.seg_text(g))
+            .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_ascii()))
+            .collect()
     }
 
     fn meta(&self) -> (String, bool) {
@@ -162,10 +170,6 @@ impl CtxState {
             .collect();
         t.extend(self.raw[tail..g.raw.end].iter().map(|k| k.ch));
         t
-    }
-
-    fn raw_str(&self) -> String {
-        self.raw.iter().map(|k| k.ch).collect()
     }
 
     fn insert_key(&mut self, key: RawKey) {
@@ -734,12 +738,10 @@ impl Engine {
         }
         s.clear_overlapping(&range, false);
         s.last_auto = None;
-        let raw: String = s.raw[range].iter().map(|k| k.ch).collect();
         let (program, record) = s.meta();
         self.effects.push(Effect::LangToggled {
             ctx,
             program,
-            raw,
             to_english,
             record,
         });
@@ -894,7 +896,10 @@ impl Engine {
             }
         }
         if s.at_end()
-            && let Some(ghost) = res.ghost.filter(|g| !g.is_empty())
+            && let Some(ghost) = res
+                .ghost
+                .map(|g| g.chars().filter(|c| !c.is_control()).collect::<String>())
+                .filter(|g| !g.is_empty())
         {
             s.ghost = Some(ghost);
             changed = true;
@@ -973,7 +978,7 @@ impl Engine {
         if let Some(e) = extra {
             text.push_str(&e);
         }
-        let raw = s.raw_str();
+        let words = s.words(&s.segments);
         s.context.push_committed(&text);
         let (program, record) = s.meta();
         Self::clear(s);
@@ -982,8 +987,8 @@ impl Engine {
             self.effects.push(Effect::Committed {
                 ctx,
                 program,
-                raw,
                 text: text.clone(),
+                words,
                 record,
             });
             acts.push(Action::Commit(text));
@@ -1003,7 +1008,7 @@ impl Engine {
         }
         let cut = last.raw.start;
         let text: String = prefix.iter().map(|g| s.seg_text(g)).collect();
-        let raw: String = s.raw[..cut].iter().map(|k| k.ch).collect();
+        let words = s.words(prefix);
         s.raw.drain(..cut);
         s.cursor = s.cursor.saturating_sub(cut);
         s.overrides = s
@@ -1020,8 +1025,8 @@ impl Engine {
         self.effects.push(Effect::Committed {
             ctx,
             program,
-            raw,
             text: text.clone(),
+            words,
             record,
         });
         vec![Action::Commit(text)]
@@ -1555,5 +1560,66 @@ mod tests {
         assert_eq!(e.composition(CTX), "s");
         assert_eq!(e.composition(3), "s");
         assert_eq!(e.composition(2), "");
+    }
+
+    fn committed(e: &mut Engine) -> Vec<(Vec<String>, bool)> {
+        e.take_effects()
+            .into_iter()
+            .filter_map(|f| match f {
+                Effect::Committed { words, record, .. } => Some((words, record)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn commit_reports_chinese_words_without_raw_keys() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        press(&mut e, KeyEvent::char('A'));
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["天氣".to_string()], true)]);
+    }
+
+    #[test]
+    fn pending_and_ascii_segments_are_not_words() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl");
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], true)]);
+    }
+
+    #[test]
+    fn terminals_are_not_recorded_or_sent_to_the_llm() {
+        let mut e = engine();
+        focus(&mut e, caps::TERMINAL);
+        type_str(&mut e, "su3");
+        assert!(!e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], false)]);
+    }
+
+    #[test]
+    fn ghost_text_is_stripped_of_control_characters() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let res = LlmResult {
+            ghost: Some("天\0氣\n\t".into()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        let r = named(&mut e, NamedKey::Right);
+        assert!(r.actions.contains(&Action::Commit("你天氣".into())));
+
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let res = LlmResult {
+            ghost: Some("\0\n".into()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_none());
     }
 }

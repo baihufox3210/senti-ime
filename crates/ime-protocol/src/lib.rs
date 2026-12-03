@@ -17,6 +17,7 @@ pub mod caps {
     pub const SENSITIVE: u32 = 1 << 1;
     pub const PREEDIT: u32 = 1 << 2;
     pub const SURROUNDING_TEXT: u32 = 1 << 3;
+    pub const TERMINAL: u32 = 1 << 4;
 }
 
 pub mod mods {

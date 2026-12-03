@@ -1,4 +1,4 @@
-use ime_core::decoder::{Decoder, decode, split_words};
+use ime_core::decoder::decode;
 use ime_core::engine::{Effect, Engine, EngineConfig};
 use ime_core::keymap::Dachen;
 use ime_core::lexicon::{EnglishLexicon, MemLexicon};
@@ -300,28 +300,24 @@ fn ghost_text_is_accepted_with_right_arrow() {
 }
 
 #[test]
-fn committed_text_splits_into_words_for_history() {
+fn committed_words_follow_the_chosen_text() {
     let mut e = engine(false);
     type_str(&mut e, "su3cl3");
     named(&mut e, NamedKey::Left);
     named(&mut e, NamedKey::Down);
     press(&mut e, KeyEvent::char('2'));
+    named(&mut e, NamedKey::End);
+    type_str(&mut e, " docker");
     e.take_effects();
     named(&mut e, NamedKey::Enter);
-    let (raw, text) = e
+    let (text, words) = e
         .take_effects()
         .into_iter()
         .find_map(|f| match f {
-            Effect::Committed { raw, text, .. } => Some((raw, text)),
+            Effect::Committed { text, words, .. } => Some((text, words)),
             _ => None,
         })
         .unwrap();
-    assert_eq!(text, "妳好");
-
-    let cfg = EngineConfig::default();
-    let lex = MemLexicon::from_tsv(LEX).unwrap();
-    let en = EnglishLexicon::from_list(EN).unwrap();
-    let spans = segment(&raw_from_str(&raw), &Dachen, &en, &cfg.costs);
-    let segs = Decoder::new(cfg.decode).decode(&spans, &lex, &[]);
-    assert_eq!(split_words(&segs, &text), Some(vec!["妳好".to_string()]));
+    assert_eq!(text, "妳好 docker");
+    assert_eq!(words, ["妳好"]);
 }

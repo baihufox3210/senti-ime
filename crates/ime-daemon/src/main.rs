@@ -1,7 +1,5 @@
-use ime_core::decoder::{Decoder, split_words};
 use ime_core::llm::LlmResult;
-use ime_core::segment::segment;
-use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon, raw_from_str};
+use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon};
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
 use ime_platform::{FileKeyStore, KeyStore, SystemKeyStore, harden_process, paths, transport};
 use ime_predictor::{
@@ -12,11 +10,11 @@ use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SAMPLE_LEX: &str = include_str!("../../../data/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/english.sample.txt");
@@ -24,6 +22,9 @@ const SAMPLE_EN: &str = include_str!("../../../data/english.sample.txt");
 const BOOST_SCALE: f32 = 0.5;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_EVERY: u32 = 20;
+const MAX_CONNECTIONS: usize = 32;
+const PRUNE_CHECK: Duration = Duration::from_secs(600);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const HISTORY_FILE: &str = "history.log";
 const HISTORY_KEY: &str = "history";
 #[cfg(feature = "llama")]
@@ -113,35 +114,18 @@ fn load_text(explicit: Option<&Path>, name: &str, fallback: &str) -> io::Result<
         .map_err(|e| io::Error::new(e.kind(), format!("讀取 {} 失敗：{e}", path.display())))
 }
 
-struct Lexicons {
-    base: MemLexicon,
-    english: Arc<EnglishLexicon>,
-    cfg: EngineConfig,
-}
-
-impl Lexicons {
-    fn split(&self, raw: &str, text: &str) -> Vec<String> {
-        let spans = segment(&raw_from_str(raw), &Dachen, &self.english, &self.cfg.costs);
-        let segs = Decoder::new(self.cfg.decode.clone()).decode(&spans, &self.base, &[]);
-        split_words(&segs, text).unwrap_or_default()
-    }
-
-    fn boosted(&self, recorder: Option<&Recorder>) -> MemLexicon {
-        let boost = recorder.and_then(|rec| {
-            rec.lexicon_boost(BOOST_SCALE, |raw, text| self.split(raw, text))
-                .inspect_err(|e| log!("讀取個人詞頻失敗，暫不套用：{e}"))
-                .ok()
-        });
-        self.base.with_boost(boost.unwrap_or_default())
+fn boosted(base: &MemLexicon, rec: &mut Recorder) -> MemLexicon {
+    match rec.lexicon_boost(BOOST_SCALE) {
+        Ok(boost) => base.with_boost(boost),
+        Err(e) => {
+            log!("讀取個人詞頻失敗，暫不套用：{e}");
+            base.clone()
+        }
     }
 }
 
-fn open_history(args: &Args) -> Option<Recorder> {
-    if args.no_history {
-        log!("已停用輸入紀錄");
-        return None;
-    }
-    let key = if args.dev_keys {
+fn open_history(dev_keys: bool) -> Option<Recorder> {
+    let key = if dev_keys {
         FileKeyStore::new(paths::config_dir().join("keys")).get_or_create(HISTORY_KEY)
     } else {
         SystemKeyStore::new().get_or_create(HISTORY_KEY)
@@ -244,11 +228,10 @@ fn to_event(eff: Effect) -> Option<(HistoryEvent, bool)> {
         Effect::Llm(_) => return None,
         Effect::Committed {
             program,
-            raw,
-            text,
+            words,
             record,
             ..
-        } => (HistoryEvent::Committed { program, raw, text }, record),
+        } => (HistoryEvent::Committed { program, words }, record),
         Effect::CandidateChosen {
             program,
             zhuyin,
@@ -265,14 +248,12 @@ fn to_event(eff: Effect) -> Option<(HistoryEvent, bool)> {
         ),
         Effect::LangToggled {
             program,
-            raw,
             to_english,
             record,
             ..
         } => (
             HistoryEvent::LangToggled {
                 program,
-                raw,
                 to_english,
             },
             record,
@@ -374,24 +355,57 @@ fn apply_result(shared: &Shared, res: LlmResult) {
     }
 }
 
-fn history_worker(shared: &Shared, mut rec: Recorder, lexicons: Lexicons, rx: Receiver<Effect>) {
+fn refresh(shared: &Shared, base: &MemLexicon, rec: &mut Recorder) {
+    let lex = boosted(base, rec);
+    lock(&shared.engine).set_lexicon(Arc::new(lex));
+}
+
+fn history_worker(
+    shared: &Shared,
+    open: impl FnOnce() -> Option<Recorder>,
+    base: MemLexicon,
+    rx: Receiver<Effect>,
+) {
+    let Some(mut rec) = open() else {
+        return;
+    };
+    refresh(shared, &base, &mut rec);
     let mut since_refresh = 0;
-    for eff in rx {
-        let Some((ev, record)) = to_event(eff) else {
-            continue;
-        };
-        match rec.record(&ev, record) {
-            Ok(true) => {
-                since_refresh += 1;
-                if since_refresh >= REFRESH_EVERY {
-                    since_refresh = 0;
-                    let lex = lexicons.boosted(Some(&rec));
-                    lock(&shared.engine).set_lexicon(Arc::new(lex));
+    let mut last_prune = Instant::now();
+    loop {
+        match rx.recv_timeout(PRUNE_CHECK) {
+            Ok(eff) => {
+                let Some((ev, record)) = to_event(eff) else {
+                    continue;
+                };
+                match rec.record(&ev, record) {
+                    Ok(true) => since_refresh += 1,
+                    Ok(false) => {}
+                    Err(e) => log!("寫入輸入紀錄失敗：{e}"),
                 }
             }
-            Ok(false) => {}
-            Err(e) => log!("寫入輸入紀錄失敗：{e}"),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
+        if last_prune.elapsed() >= PRUNE_INTERVAL {
+            last_prune = Instant::now();
+            if let Err(e) = rec.prune() {
+                log!("清理過期紀錄失敗：{e}");
+            }
+            since_refresh = REFRESH_EVERY;
+        }
+        if since_refresh >= REFRESH_EVERY {
+            since_refresh = 0;
+            refresh(shared, &base, &mut rec);
+        }
+    }
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -421,23 +435,16 @@ fn run(args: Args) -> io::Result<()> {
         enable_llm: model.name() != NullModel.name(),
         ..EngineConfig::default()
     };
-    let lexicons = Lexicons {
-        base,
-        english: Arc::clone(&english),
-        cfg: cfg.clone(),
-    };
-    let recorder = open_history(&args);
-    let lex = lexicons.boosted(recorder.as_ref());
-    log!("詞庫 {} 筆，語言模型：{}", lex.len(), model.name());
+    log!("詞庫 {} 筆，語言模型：{}", base.len(), model.name());
 
-    let engine = Engine::new(Box::new(Dachen), Arc::new(lex), english, cfg);
+    let engine = Engine::new(Box::new(Dachen), Arc::new(base.clone()), english, cfg);
     let worker = PredictorWorker::spawn(Predictor::new(model, PredictorConfig::default()));
-    let (history_tx, history_rx) = match recorder {
-        Some(_) => {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        }
-        None => (None, None),
+    let (history_tx, history_rx) = if args.no_history {
+        log!("已停用輸入紀錄");
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(rx))
     };
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
@@ -457,27 +464,39 @@ fn run(args: Args) -> io::Result<()> {
                 }
             })?;
     }
-    if let (Some(rec), Some(rx)) = (recorder, history_rx) {
+    if let Some(rx) = history_rx {
         let shared = Arc::clone(&shared);
+        let dev_keys = args.dev_keys;
         thread::Builder::new()
             .name("history".into())
-            .spawn(move || history_worker(&shared, rec, lexicons, rx))?;
+            .spawn(move || history_worker(&shared, || open_history(dev_keys), base, rx))?;
     }
 
     let endpoint = args.endpoint.unwrap_or_else(paths::ipc_endpoint);
     let listener = bind(&endpoint)?;
     log!("監聽 {endpoint}");
+    let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
+                if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    log!("連線數已達上限 {MAX_CONNECTIONS}，拒絕新連線");
+                    continue;
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let guard = ConnGuard(Arc::clone(&active));
                 let shared = Arc::clone(&shared);
-                thread::Builder::new().name("conn".into()).spawn(move || {
+                let spawned = thread::Builder::new().name("conn".into()).spawn(move || {
+                    let _guard = guard;
                     if let Err(e) = serve(&shared, stream)
                         && e.kind() != io::ErrorKind::UnexpectedEof
                     {
                         log!("連線結束：{e}");
                     }
-                })?;
+                });
+                if let Err(e) = spawned {
+                    log!("建立連線執行緒失敗：{e}");
+                }
             }
             Err(e) => log!("接受連線失敗：{e}"),
         }
@@ -517,12 +536,8 @@ mod tests {
         parse_args(v.iter().map(|s| s.to_string()))
     }
 
-    fn lexicons() -> Lexicons {
-        Lexicons {
-            base: MemLexicon::from_tsv(SAMPLE_LEX).unwrap(),
-            english: Arc::new(EnglishLexicon::from_list(SAMPLE_EN).unwrap()),
-            cfg: EngineConfig::default(),
-        }
+    fn english() -> Arc<EnglishLexicon> {
+        Arc::new(EnglishLexicon::from_list(SAMPLE_EN).unwrap())
     }
 
     #[test]
@@ -584,20 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn splits_committed_text_with_the_base_lexicon() {
-        let l = lexicons();
-        assert_eq!(l.split("gj bj4z83", "輸入法"), ["輸入法"]);
-        assert_eq!(l.split("su3cl3", "妳好"), ["妳好"]);
-        assert!(l.split("su3cl3", "完全不同的字").is_empty());
-    }
-
-    #[test]
-    fn boost_is_skipped_without_history() {
-        let lex = lexicons().boosted(None);
-        assert!(!lex.is_empty());
-    }
-
-    #[test]
     fn refuses_to_steal_a_live_endpoint() {
         let dir = std::env::temp_dir().join(format!("senti-daemon-test-{}", std::process::id()));
         let ep = dir
@@ -611,11 +612,10 @@ mod tests {
     }
 
     fn shared() -> (Arc<Shared>, PredictorWorker) {
-        let l = lexicons();
         let engine = Engine::new(
             Box::new(Dachen),
             Arc::new(MemLexicon::from_tsv(SAMPLE_LEX).unwrap()),
-            l.english,
+            english(),
             EngineConfig {
                 enable_llm: false,
                 ..EngineConfig::default()
@@ -770,5 +770,163 @@ mod tests {
         drop(client);
         h.join().unwrap().ok();
         assert_eq!(probe.write_timeout().unwrap(), Some(WRITE_TIMEOUT));
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            TempDir(std::env::temp_dir().join(format!(
+                "senti-daemon-hist-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            )))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    const HIST_KEY: [u8; 32] = [1; 32];
+
+    fn chosen_ev(word: &str) -> HistoryEvent {
+        HistoryEvent::CandidateChosen {
+            program: "kate".into(),
+            zhuyin: "ㄍㄢˇ".into(),
+            chosen: word.into(),
+        }
+    }
+
+    fn type_and_clear(shared: &Shared, ctx: CtxId, keys: &str) -> String {
+        let mut e = lock(&shared.engine);
+        for c in keys.chars() {
+            e.handle(ShellMsg::Key {
+                ctx,
+                key: KeyEvent::char(c),
+            });
+        }
+        let text = e.composition(ctx);
+        e.handle(ShellMsg::Key {
+            ctx,
+            key: KeyEvent::named(NamedKey::Escape),
+        });
+        text
+    }
+
+    fn wait_for(shared: &Shared, keys: &str, want: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while type_and_clear(shared, 1, keys) != want {
+            assert!(Instant::now() < deadline, "等不到 {want}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn spawn_history(
+        shared: &Arc<Shared>,
+        open: impl FnOnce() -> Option<Recorder> + Send + 'static,
+        rx: Receiver<Effect>,
+    ) -> thread::JoinHandle<()> {
+        let s = Arc::clone(shared);
+        let base = MemLexicon::from_tsv(SAMPLE_LEX).unwrap();
+        thread::spawn(move || history_worker(&s, open, base, rx))
+    }
+
+    fn recorder_at(path: std::path::PathBuf) -> Option<Recorder> {
+        let store = ime_history::FileStore::open(path, &HIST_KEY).ok()?;
+        Some(Recorder::new(PrivacyPolicy::default(), Box::new(store)))
+    }
+
+    #[test]
+    fn history_loads_in_the_background_and_boosts_the_engine() {
+        use ime_history::HistoryStore;
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let mut store = ime_history::FileStore::open(path.clone(), &HIST_KEY).unwrap();
+        for _ in 0..5 {
+            store.append(&chosen_ev("敢")).unwrap();
+        }
+        drop(store);
+
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(
+            &shared,
+            move || {
+                gate_rx.recv().ok();
+                recorder_at(path)
+            },
+            rx,
+        );
+        assert_eq!(type_and_clear(&shared, 1, "e03"), "感");
+        gate_tx.send(()).unwrap();
+        wait_for(&shared, "e03", "敢");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn lexicon_refreshes_after_enough_recorded_events() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        wait_for(&shared, "e03", "感");
+        for _ in 0..REFRESH_EVERY {
+            tx.send(Effect::CandidateChosen {
+                ctx: 1,
+                program: "kate".into(),
+                zhuyin: "ㄍㄢˇ".into(),
+                chosen: "敢".into(),
+                record: true,
+            })
+            .unwrap();
+        }
+        wait_for(&shared, "e03", "敢");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn unrecorded_effects_never_reach_the_boost() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        for _ in 0..REFRESH_EVERY * 2 {
+            tx.send(Effect::CandidateChosen {
+                ctx: 1,
+                program: "kate".into(),
+                zhuyin: "ㄍㄢˇ".into(),
+                chosen: "敢".into(),
+                record: false,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        h.join().unwrap();
+        assert_eq!(type_and_clear(&shared, 1, "e03"), "感");
+    }
+
+    #[test]
+    fn worker_exits_quietly_when_history_cannot_open() {
+        let (shared, _worker) = shared();
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, || None, rx);
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn connection_guard_releases_its_slot() {
+        let n = Arc::new(AtomicUsize::new(1));
+        drop(ConnGuard(Arc::clone(&n)));
+        assert_eq!(n.load(Ordering::SeqCst), 0);
     }
 }

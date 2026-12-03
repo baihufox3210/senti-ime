@@ -47,8 +47,7 @@ impl Integrity {
 pub enum HistoryEvent {
     Committed {
         program: String,
-        raw: String,
-        text: String,
+        words: Vec<String>,
     },
     CandidateChosen {
         program: String,
@@ -57,7 +56,6 @@ pub enum HistoryEvent {
     },
     LangToggled {
         program: String,
-        raw: String,
         to_english: bool,
     },
     AutoCorrectionReverted {
@@ -78,9 +76,12 @@ impl HistoryEvent {
     }
 
     fn encode(&self, ts: u64) -> String {
+        let joined;
+        let empty = String::new();
         let (kind, program, a, b) = match self {
-            HistoryEvent::Committed { program, raw, text } => {
-                ("commit", program, raw, text.as_str())
+            HistoryEvent::Committed { program, words } => {
+                joined = words.join("\n");
+                ("words", program, &joined, "")
             }
             HistoryEvent::CandidateChosen {
                 program,
@@ -89,9 +90,13 @@ impl HistoryEvent {
             } => ("choose", program, zhuyin, chosen.as_str()),
             HistoryEvent::LangToggled {
                 program,
-                raw,
                 to_english,
-            } => ("toggle", program, raw, if *to_english { "1" } else { "0" }),
+            } => (
+                "toggle",
+                program,
+                &empty,
+                if *to_english { "1" } else { "0" },
+            ),
             HistoryEvent::AutoCorrectionReverted { program, from, to } => {
                 ("revert", program, from, to.as_str())
             }
@@ -110,10 +115,17 @@ impl HistoryEvent {
             return None;
         }
         let ev = match kind {
+            "words" => HistoryEvent::Committed {
+                program,
+                words: a
+                    .split('\n')
+                    .filter(|w| !w.is_empty())
+                    .map(String::from)
+                    .collect(),
+            },
             "commit" => HistoryEvent::Committed {
                 program,
-                raw: a,
-                text: b,
+                words: Vec::new(),
             },
             "choose" => HistoryEvent::CandidateChosen {
                 program,
@@ -122,7 +134,6 @@ impl HistoryEvent {
             },
             "toggle" => HistoryEvent::LangToggled {
                 program,
-                raw: a,
                 to_english: match b.as_str() {
                     "1" | "true" => true,
                     "0" | "false" => false,
@@ -167,12 +178,13 @@ impl Default for PrivacyPolicy {
 
 impl PrivacyPolicy {
     pub fn allows(&self, ev: &HistoryEvent) -> bool {
-        let program = ev.program();
+        let program = ev.program().to_lowercase();
         self.enabled
             && !self
                 .blocked_programs
                 .iter()
-                .any(|p| p.eq_ignore_ascii_case(program))
+                .map(|p| p.trim().to_lowercase())
+                .any(|p| !p.is_empty() && program.contains(&p))
     }
 }
 
@@ -199,8 +211,26 @@ impl Default for BoostWeights {
     }
 }
 
-pub fn no_split(_raw: &str, _text: &str) -> Vec<String> {
-    Vec::new()
+#[derive(Debug, Default)]
+struct Counts {
+    chosen: HashMap<String, u32>,
+    committed: HashMap<String, u32>,
+}
+
+impl Counts {
+    fn add(&mut self, ev: &HistoryEvent) {
+        match ev {
+            HistoryEvent::CandidateChosen { chosen, .. } if !chosen.is_empty() => {
+                *self.chosen.entry(chosen.clone()).or_default() += 1;
+            }
+            HistoryEvent::Committed { words, .. } => {
+                for w in words.iter().filter(|w| !w.is_empty()) {
+                    *self.committed.entry(w.clone()).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct Recorder {
@@ -208,6 +238,7 @@ pub struct Recorder {
     pub paused: bool,
     pub weights: BoostWeights,
     store: Box<dyn HistoryStore>,
+    counts: Option<Counts>,
 }
 
 impl Recorder {
@@ -217,6 +248,7 @@ impl Recorder {
             paused: false,
             weights: BoostWeights::default(),
             store,
+            counts: None,
         }
     }
 
@@ -224,51 +256,60 @@ impl Recorder {
         if !record || self.paused || !self.policy.allows(ev) {
             return Ok(false);
         }
+        if let HistoryEvent::Committed { words, .. } = ev
+            && words.is_empty()
+        {
+            return Ok(false);
+        }
         self.store.append(ev)?;
+        if let Some(c) = &mut self.counts {
+            c.add(ev);
+        }
         Ok(true)
     }
 
-    pub fn word_weights(
-        &self,
-        split: impl Fn(&str, &str) -> Vec<String>,
-    ) -> io::Result<HashMap<String, f32>> {
-        let mut weights: HashMap<String, f32> = HashMap::new();
-        let mut add = |word: String, w: f32| {
-            if !word.is_empty() && w > 0.0 {
-                *weights.entry(word).or_insert(0.0) += w;
+    fn counts(&mut self) -> io::Result<&Counts> {
+        if self.counts.is_none() {
+            let mut c = Counts::default();
+            for (_, ev) in self.store.events()? {
+                c.add(&ev);
             }
-        };
-        for (_, ev) in self.store.events()? {
-            match ev {
-                HistoryEvent::CandidateChosen { chosen, .. } => add(chosen, self.weights.chosen),
-                HistoryEvent::Committed { raw, text, .. } => {
-                    for word in split(&raw, &text) {
-                        add(word, self.weights.committed);
-                    }
-                }
-                HistoryEvent::LangToggled { .. } | HistoryEvent::AutoCorrectionReverted { .. } => {}
-            }
+            self.counts = Some(c);
         }
-        Ok(weights)
+        Ok(self.counts.get_or_insert_with(Counts::default))
     }
 
-    pub fn lexicon_boost(
-        &self,
-        scale: f32,
-        split: impl Fn(&str, &str) -> Vec<String>,
-    ) -> io::Result<HashMap<String, f32>> {
+    pub fn word_weights(&mut self) -> io::Result<HashMap<String, f32>> {
+        let w = self.weights;
+        let c = self.counts()?;
+        let mut out: HashMap<String, f32> = HashMap::new();
+        for (map, weight) in [(&c.chosen, w.chosen), (&c.committed, w.committed)] {
+            if weight <= 0.0 {
+                continue;
+            }
+            for (word, n) in map {
+                *out.entry(word.clone()).or_insert(0.0) += weight * *n as f32;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn lexicon_boost(&mut self, scale: f32) -> io::Result<HashMap<String, f32>> {
         Ok(self
-            .word_weights(split)?
+            .word_weights()?
             .into_iter()
             .map(|(w, c)| (w, c.ln_1p() * scale))
             .collect())
     }
 
     pub fn wipe(&mut self) -> io::Result<()> {
-        self.store.wipe()
+        self.store.wipe()?;
+        self.counts = Some(Counts::default());
+        Ok(())
     }
 
     pub fn prune(&mut self) -> io::Result<()> {
+        self.counts = None;
         self.store.prune(self.policy.retention_days)
     }
 
@@ -806,11 +847,10 @@ mod tests {
         }
     }
 
-    fn committed(raw: &str, text: &str) -> HistoryEvent {
+    fn committed(words: &[&str]) -> HistoryEvent {
         HistoryEvent::Committed {
             program: "kate".into(),
-            raw: raw.into(),
-            text: text.into(),
+            words: words.iter().map(|w| w.to_string()).collect(),
         }
     }
 
@@ -855,41 +895,98 @@ mod tests {
     }
 
     #[test]
+    fn blocklist_matches_app_ids_by_substring() {
+        let p = PrivacyPolicy::default();
+        for name in [
+            "org.keepassxc.KeePassXC",
+            "KeePassXC",
+            "com.bitwarden.desktop",
+            "org.gnome.seahorse.Application",
+            "1Password",
+        ] {
+            assert!(!p.allows(&chosen(name, "敢")), "{name} 應被擋下");
+        }
+        assert!(p.allows(&chosen("kate", "敢")));
+        assert!(p.allows(&chosen("", "敢")));
+        let blank = PrivacyPolicy {
+            blocked_programs: vec!["".into(), "  ".into()],
+            ..PrivacyPolicy::default()
+        };
+        assert!(blank.allows(&chosen("kate", "敢")));
+    }
+
+    #[test]
     fn boost_grows_with_choices_and_wipe_clears_it() {
         let dir = TempDir::new();
         let mut r = recorder(&dir);
         r.record(&chosen("kate", "敢"), true).unwrap();
-        let once = r.lexicon_boost(1.0, no_split).unwrap()["敢"];
+        let once = r.lexicon_boost(1.0).unwrap()["敢"];
         r.record(&chosen("kate", "敢"), true).unwrap();
-        let twice = r.lexicon_boost(1.0, no_split).unwrap()["敢"];
+        let twice = r.lexicon_boost(1.0).unwrap()["敢"];
         assert!(once > 0.0 && twice > once);
 
         r.wipe().unwrap();
-        assert!(r.lexicon_boost(1.0, no_split).unwrap().is_empty());
+        assert!(r.lexicon_boost(1.0).unwrap().is_empty());
         assert!(r.record(&chosen("kate", "感"), true).unwrap());
-        assert_eq!(r.lexicon_boost(1.0, no_split).unwrap().len(), 1);
+        assert_eq!(r.lexicon_boost(1.0).unwrap().len(), 1);
         assert!(r.verify().unwrap().is_intact());
     }
 
     #[test]
-    fn committed_text_counts_through_the_splitter_with_lower_weight() {
+    fn committed_words_count_with_lower_weight() {
         let dir = TempDir::new();
         let mut r = recorder(&dir);
-        r.record(&committed("wu0 fu4", "天氣"), true).unwrap();
-        r.record(&committed("wu0 fu4", "天氣"), true).unwrap();
+        r.record(&committed(&["天氣", "很好"]), true).unwrap();
+        r.record(&committed(&["天氣"]), true).unwrap();
         r.record(&chosen("kate", "敢"), true).unwrap();
 
-        let split = |raw: &str, text: &str| {
-            assert_eq!(raw, "wu0 fu4");
-            vec![text.to_string()]
-        };
-        let w = r.word_weights(split).unwrap();
+        let w = r.word_weights().unwrap();
         assert!((w["天氣"] - 2.0 * r.weights.committed).abs() < 1e-6);
+        assert!((w["很好"] - r.weights.committed).abs() < 1e-6);
         assert!((w["敢"] - r.weights.chosen).abs() < 1e-6);
-        assert!(!r.word_weights(no_split).unwrap().contains_key("天氣"));
 
         r.weights.committed = 0.0;
-        assert!(!r.word_weights(split).unwrap().contains_key("天氣"));
+        assert!(!r.word_weights().unwrap().contains_key("天氣"));
+    }
+
+    #[test]
+    fn commits_without_words_are_not_recorded() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        assert!(!r.record(&committed(&[]), true).unwrap());
+        assert!(r.verify().unwrap().records == 0);
+    }
+
+    #[test]
+    fn cached_counts_match_a_fresh_reload() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&committed(&["天氣"]), true).unwrap();
+        let before = r.word_weights().unwrap();
+        r.record(&committed(&["天氣", "很好"]), true).unwrap();
+        r.record(&chosen("kate", "敢"), true).unwrap();
+        let cached = r.word_weights().unwrap();
+        assert_ne!(before, cached);
+        let fresh = recorder(&dir).word_weights().unwrap();
+        assert_eq!(cached, fresh);
+        r.prune().unwrap();
+        assert_eq!(r.word_weights().unwrap(), fresh);
+    }
+
+    #[test]
+    fn legacy_commit_records_keep_no_keystrokes() {
+        let dir = TempDir::new();
+        let old = "1\tcommit\tkate\tsu3cl3\t你好";
+        create_private_dir(dir.file().parent().unwrap()).unwrap();
+        fs::write(
+            dir.file(),
+            format!("{}\n", old.replace("1\t", &format!("{}\t", now()))),
+        )
+        .unwrap();
+        let store = open(&dir);
+        assert_eq!(kinds(&store), [committed(&[])]);
+        let raw = fs::read_to_string(dir.file()).unwrap();
+        assert!(!raw.contains("su3cl3"));
     }
 
     #[test]
@@ -899,13 +996,11 @@ mod tests {
         let events = [
             HistoryEvent::Committed {
                 program: "a\tb".into(),
-                raw: "x\\y".into(),
-                text: "line1\nline2\r一".into(),
+                words: vec!["x\\y".into(), "一\r".into(), "天\t氣".into()],
             },
             chosen("kate", "敢"),
             HistoryEvent::LangToggled {
                 program: "kate".into(),
-                raw: "e03".into(),
                 to_english: true,
             },
             HistoryEvent::AutoCorrectionReverted {
@@ -928,12 +1023,11 @@ mod tests {
         store
             .append(&HistoryEvent::Committed {
                 program: "secret-app".into(),
-                raw: "su3cl3".into(),
-                text: "你好".into(),
+                words: vec!["你好".into()],
             })
             .unwrap();
         let raw = fs::read_to_string(dir.file()).unwrap();
-        for needle in ["secret-app", "su3cl3", "你好", "commit"] {
+        for needle in ["secret-app", "你好", "words"] {
             assert!(!raw.contains(needle), "{needle} 出現在紀錄檔中");
         }
     }
