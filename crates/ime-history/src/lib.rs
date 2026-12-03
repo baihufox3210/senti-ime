@@ -27,7 +27,6 @@ const NONCE_LEN: usize = 24;
 const PAD_BLOCK: usize = 64;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_FILE_BYTES: u64 = 4 * 1024;
-const LEGACY_TABS: usize = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Integrity {
@@ -123,10 +122,6 @@ impl HistoryEvent {
                     .map(String::from)
                     .collect(),
             },
-            "commit" => HistoryEvent::Committed {
-                program,
-                words: Vec::new(),
-            },
             "choose" => HistoryEvent::CandidateChosen {
                 program,
                 zhuyin: a,
@@ -135,8 +130,8 @@ impl HistoryEvent {
             "toggle" => HistoryEvent::LangToggled {
                 program,
                 to_english: match b.as_str() {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
+                    "1" => true,
+                    "0" => false,
                     _ => return None,
                 },
             },
@@ -652,24 +647,15 @@ impl FileStore {
         restrict(&private_options().create(true).append(true).open(&path)?)?;
 
         let lines = read_lines(&path, MAX_FILE_BYTES)?;
-        let legacy = match lines.first() {
-            None => Some(Vec::new()),
-            Some(first) if first.starts_with(HEADER_TAG) => None,
-            Some(_) if lines.iter().all(|l| l.matches('\t').count() >= LEGACY_TABS) => Some(
-                lines
-                    .iter()
-                    .filter_map(|l| HistoryEvent::decode(l.trim_end_matches('\r')))
-                    .collect(),
-            ),
-            Some(_) => {
-                return Err(invalid(format!(
-                    "無法辨識的紀錄檔格式，未做任何修改：{}",
-                    path.display()
-                )));
-            }
-        };
-
-        if let Some(events) = legacy {
+        if let Some(first) = lines.first()
+            && !first.starts_with(HEADER_TAG)
+        {
+            return Err(invalid(format!(
+                "無法辨識的紀錄檔格式，未做任何修改：{}",
+                path.display()
+            )));
+        }
+        if lines.is_empty() {
             let mut store = FileStore {
                 cipher: FileCipher::fresh(&master)?,
                 path,
@@ -678,7 +664,7 @@ impl FileStore {
                 known_len: 0,
                 limit: MAX_FILE_BYTES,
             };
-            store.rewrite(events)?;
+            store.rewrite(Vec::new())?;
             return Ok(store);
         }
 
@@ -974,22 +960,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_commit_records_keep_no_keystrokes() {
-        let dir = TempDir::new();
-        let old = "1\tcommit\tkate\tsu3cl3\t你好";
-        create_private_dir(dir.file().parent().unwrap()).unwrap();
-        fs::write(
-            dir.file(),
-            format!("{}\n", old.replace("1\t", &format!("{}\t", now()))),
-        )
-        .unwrap();
-        let store = open(&dir);
-        assert_eq!(kinds(&store), [committed(&[])]);
-        let raw = fs::read_to_string(dir.file()).unwrap();
-        assert!(!raw.contains("su3cl3"));
-    }
-
-    #[test]
     fn every_event_kind_round_trips_with_special_characters() {
         let dir = TempDir::new();
         let mut store = open(&dir);
@@ -1184,17 +1154,6 @@ mod tests {
         let i = store.verify().unwrap();
         assert_eq!(i.records, 40);
         assert!(i.is_intact(), "{i:?}");
-    }
-
-    #[test]
-    fn legacy_plaintext_history_is_migrated() {
-        let dir = TempDir::new();
-        create_private_dir(dir.file().parent().unwrap()).unwrap();
-        let old = chosen("kate", "敢").encode(now());
-        fs::write(dir.file(), format!("{old}\n")).unwrap();
-        let store = open(&dir);
-        assert_eq!(kinds(&store), [chosen("kate", "敢")]);
-        assert!(!fs::read_to_string(dir.file()).unwrap().contains("敢"));
     }
 
     #[test]
