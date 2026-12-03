@@ -1,0 +1,12 @@
+[package]
+name = "ime-client-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ime-protocol.workspace = true
+ime-platform.workspace = true

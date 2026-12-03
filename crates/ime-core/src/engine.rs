@@ -1,0 +1,1780 @@
+use crate::context::ContextBuffer;
+use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
+use crate::keymap::Keymap;
+use crate::lexicon::{EnglishLexicon, Lexicon};
+use crate::llm::{LlmJob, LlmResult};
+use crate::punct;
+use crate::segment::{Costs, Span, SpanKind, segment};
+use crate::{LangHint, RawKey};
+use ime_protocol::{
+    Action, CtxId, KeyEvent, NamedKey, PreeditSeg, Response, ShellMsg, caps, mods, style,
+};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub max_raw_keys: usize,
+    pub context_chars: usize,
+    pub costs: Costs,
+    pub enable_llm: bool,
+    pub max_llm_candidates: usize,
+    pub page_size: usize,
+    pub max_contexts: usize,
+    pub decode: DecodeConfig,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            max_raw_keys: 80,
+            context_chars: 400,
+            costs: Costs::default(),
+            enable_llm: true,
+            max_llm_candidates: 5,
+            page_size: 9,
+            max_contexts: 256,
+            decode: DecodeConfig {
+                segment_penalty: 1.0,
+                ..DecodeConfig::default()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Effect {
+    Committed {
+        ctx: CtxId,
+        program: String,
+        text: String,
+        words: Vec<String>,
+        record: bool,
+    },
+    CandidateChosen {
+        ctx: CtxId,
+        program: String,
+        zhuyin: String,
+        chosen: String,
+        record: bool,
+    },
+    LangToggled {
+        ctx: CtxId,
+        program: String,
+        to_english: bool,
+        record: bool,
+    },
+    AutoCorrectionReverted {
+        ctx: CtxId,
+        program: String,
+        from: String,
+        to: String,
+        record: bool,
+    },
+    Llm(LlmJob),
+}
+
+#[derive(Debug, Clone)]
+struct Override {
+    text: String,
+    locked: bool,
+    auto: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CandMode {
+    items: Vec<Candidate>,
+    selected: usize,
+}
+
+type WordEdit = (Range<usize>, String);
+
+#[derive(Debug, Clone)]
+struct AutoEdit {
+    added: Vec<Range<usize>>,
+    original: Vec<(Range<usize>, String)>,
+}
+
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+#[derive(Default)]
+struct CtxState {
+    program: String,
+    caps: u32,
+    raw: Vec<RawKey>,
+    cursor: usize,
+    stops: Vec<usize>,
+    spans: Vec<Span>,
+    overrides: HashMap<(usize, usize), Override>,
+    segments: Vec<Segment>,
+    generation: u64,
+    ghost: Option<String>,
+    cand: Option<CandMode>,
+    context: ContextBuffer,
+    last_auto: Option<AutoEdit>,
+    job_alts: Vec<Option<Vec<WordEdit>>>,
+    decoder: Decoder,
+    last_used: u64,
+}
+
+impl CtxState {
+    fn disabled(&self) -> bool {
+        self.caps & caps::PASSWORD != 0
+    }
+
+    fn record(&self) -> bool {
+        self.caps & (caps::PASSWORD | caps::SENSITIVE | caps::TERMINAL) == 0
+    }
+
+    fn words(&self, segments: &[Segment]) -> Vec<String> {
+        segments
+            .iter()
+            .filter(|g| g.kind == SegKind::Zh && !g.pending)
+            .map(|g| self.seg_text(g))
+            .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_ascii()))
+            .collect()
+    }
+
+    fn meta(&self) -> (String, bool) {
+        (self.program.clone(), self.record())
+    }
+
+    fn at_end(&self) -> bool {
+        self.cursor == self.raw.len()
+    }
+
+    fn text(&self) -> String {
+        self.segments.iter().map(|g| self.seg_text(g)).collect()
+    }
+
+    fn seg_text(&self, g: &Segment) -> String {
+        if g.locked || g.kind != SegKind::Zh {
+            return g.text.clone();
+        }
+        if let [y] = g.syllables.as_slice()
+            && g.text == y.to_string()
+        {
+            return self.raw[g.raw.clone()].iter().map(|k| k.ch).collect();
+        }
+        if !g.pending {
+            return g.text.clone();
+        }
+        let n = g.syllables.last().map_or(0, |y| y.base().chars().count());
+        let tail = g.raw.end.saturating_sub(n).max(g.raw.start);
+        let mut t: String = g
+            .text
+            .chars()
+            .take(g.syllables.len().saturating_sub(1))
+            .collect();
+        t.extend(self.raw[tail..g.raw.end].iter().map(|k| k.ch));
+        t
+    }
+
+    fn insert_key(&mut self, key: RawKey) {
+        let at = self.cursor;
+        self.reshape_overrides(at, at, 1);
+        self.raw.insert(at, key);
+        self.cursor += 1;
+    }
+
+    fn remove_keys(&mut self, r: Range<usize>) {
+        let n = r.len();
+        self.reshape_overrides(r.start, r.end, -(n as isize));
+        self.raw.drain(r.clone());
+        if self.cursor >= r.end {
+            self.cursor -= n;
+        } else if self.cursor > r.start {
+            self.cursor = r.start;
+        }
+    }
+
+    fn shows_char(&self, sp: &Span) -> bool {
+        let SpanKind::Zhuyin(y) = &sp.kind else {
+            return false;
+        };
+        let Some(g) = self
+            .segments
+            .iter()
+            .find(|g| g.raw.start <= sp.start && sp.end <= g.raw.end)
+        else {
+            return false;
+        };
+        if g.locked {
+            return true;
+        }
+        if g.kind != SegKind::Zh || (g.syllables.len() == 1 && g.text == y.to_string()) {
+            return false;
+        }
+        !(g.pending && sp.end == g.raw.end)
+    }
+
+    fn deletion(&self, at: usize, before: bool) -> Range<usize> {
+        self.zh_spans()
+            .find(|sp| if before { sp.end == at } else { sp.start == at })
+            .filter(|sp| self.shows_char(sp))
+            .map_or(if before { at - 1..at } else { at..at + 1 }, |sp| {
+                sp.start..sp.end
+            })
+    }
+
+    fn reshape_overrides(&mut self, lo: usize, hi: usize, delta: isize) {
+        let shift = |(b, e): (usize, usize)| {
+            (
+                b.checked_add_signed(delta).unwrap(),
+                e.checked_add_signed(delta).unwrap(),
+            )
+        };
+        for ((b, e), o) in std::mem::take(&mut self.overrides) {
+            if e <= lo {
+                self.overrides.insert((b, e), o);
+            } else if b >= hi {
+                self.overrides.insert(shift((b, e)), o);
+            } else {
+                for (r, part) in self.split_override(b, e, &o, lo, hi) {
+                    let r = if r.0 >= hi { shift(r) } else { r };
+                    self.overrides.insert(r, part);
+                }
+            }
+        }
+    }
+
+    fn split_override(
+        &self,
+        b: usize,
+        e: usize,
+        o: &Override,
+        lo: usize,
+        hi: usize,
+    ) -> Vec<((usize, usize), Override)> {
+        let parts: Vec<&Span> = self
+            .spans
+            .iter()
+            .filter(|sp| sp.start >= b && sp.end <= e)
+            .collect();
+        let chars: Vec<char> = o.text.chars().collect();
+        let tiles = parts.first().is_some_and(|p| p.start == b)
+            && parts.last().is_some_and(|p| p.end == e)
+            && parts
+                .iter()
+                .all(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)));
+        if !tiles || chars.len() != parts.len() {
+            return Vec::new();
+        }
+        let left = parts.iter().take_while(|sp| sp.end <= lo).count();
+        let right = parts
+            .iter()
+            .position(|sp| sp.start >= hi)
+            .unwrap_or(parts.len());
+        let piece = |text: &[char]| Override {
+            text: text.iter().collect(),
+            ..o.clone()
+        };
+        let mut out = Vec::new();
+        if left > 0 {
+            out.push(((b, parts[left - 1].end), piece(&chars[..left])));
+        }
+        if right < parts.len() {
+            out.push(((parts[right].start, e), piece(&chars[right..])));
+        }
+        out
+    }
+
+    fn prev_stop(&self) -> usize {
+        self.stops
+            .iter()
+            .rev()
+            .find(|&&p| p < self.cursor)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn next_stop(&self) -> usize {
+        self.stops
+            .iter()
+            .find(|&&p| p > self.cursor)
+            .copied()
+            .unwrap_or(self.raw.len())
+    }
+
+    fn locks(&self, include_auto: bool) -> Vec<Lock> {
+        self.overrides
+            .iter()
+            .filter(|(_, o)| include_auto || o.locked)
+            .map(|(&(b, e), o)| Lock {
+                raw: b..e,
+                text: o.text.clone(),
+            })
+            .collect()
+    }
+
+    fn clear_overlapping(&mut self, r: &Range<usize>, keep_locked: bool) {
+        self.overrides
+            .retain(|&(b, e), o| !overlaps(&(b..e), r) || (keep_locked && o.locked));
+    }
+
+    fn zh_spans(&self) -> impl Iterator<Item = &Span> {
+        self.spans
+            .iter()
+            .filter(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)))
+    }
+
+    fn cand_anchor(&self) -> Option<usize> {
+        self.zh_spans()
+            .find(|sp| sp.end == self.cursor)
+            .or_else(|| self.zh_spans().find(|sp| sp.start == self.cursor))
+            .map(|sp| sp.end)
+    }
+
+    fn zhuyin_of(&self, r: &Range<usize>) -> String {
+        self.spans
+            .iter()
+            .filter(|sp| sp.start >= r.start && sp.end <= r.end)
+            .filter_map(|sp| match &sp.kind {
+                SpanKind::Zhuyin(y) => Some(y.to_string()),
+                SpanKind::English(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn bind_into_word(&self, c: &Candidate) -> (Range<usize>, String) {
+        let fallback = (c.raw.clone(), c.text.clone());
+        let Some(g) = self.segments.iter().find(|g| {
+            g.kind == SegKind::Zh
+                && !g.pending
+                && g.raw.start <= c.raw.start
+                && c.raw.end <= g.raw.end
+                && g.raw != c.raw
+        }) else {
+            return fallback;
+        };
+        let chars: Vec<char> = g.text.chars().collect();
+        if chars.len() != g.syllables.len() || c.text.chars().count() != c.syllables {
+            return fallback;
+        }
+        let off = self
+            .zh_spans()
+            .filter(|sp| sp.start >= g.raw.start && sp.end <= c.raw.start)
+            .count();
+        let mut text: String = chars[..off].iter().collect();
+        text.push_str(&c.text);
+        text.extend(&chars[off + c.syllables..]);
+        (g.raw.clone(), text)
+    }
+
+    fn seg_before_cursor(&self, pred: impl Fn(&Segment) -> bool) -> Option<usize> {
+        self.segments
+            .iter()
+            .rposition(|g| g.raw.start < self.cursor && pred(g))
+    }
+
+    fn cursor_chars_in(&self, g: &Segment, text: &str) -> usize {
+        let len = text.chars().count();
+        let rel = self.cursor - g.raw.start;
+        if g.kind != SegKind::Zh || len == g.raw.len() {
+            return rel.min(len);
+        }
+        let inner = |p: &&usize| **p > g.raw.start && **p < g.raw.end;
+        let done = self
+            .stops
+            .iter()
+            .filter(inner)
+            .filter(|&&p| p <= self.cursor)
+            .count();
+        let in_last = !self.stops.iter().filter(inner).any(|&p| p > self.cursor);
+        let partial = if g.pending && !g.locked && in_last {
+            let from = self
+                .stops
+                .iter()
+                .rev()
+                .find(|&&p| p <= self.cursor)
+                .copied()
+                .unwrap_or(g.raw.start)
+                .max(g.raw.start);
+            self.cursor - from
+        } else {
+            0
+        };
+        (done + partial).min(len)
+    }
+}
+
+pub struct Engine {
+    keymap: Box<dyn Keymap>,
+    lex: Arc<dyn Lexicon>,
+    en: Arc<EnglishLexicon>,
+    cfg: EngineConfig,
+    ctxs: HashMap<CtxId, CtxState>,
+    effects: Vec<Effect>,
+    tick: u64,
+}
+
+fn pass() -> Response {
+    Response {
+        handled: false,
+        actions: vec![],
+    }
+}
+
+fn eat(actions: Vec<Action>) -> Response {
+    Response {
+        handled: true,
+        actions,
+    }
+}
+
+fn pass_with(actions: Vec<Action>) -> Response {
+    Response {
+        handled: false,
+        actions,
+    }
+}
+
+impl Engine {
+    pub fn new(
+        keymap: Box<dyn Keymap>,
+        lex: Arc<dyn Lexicon>,
+        en: Arc<EnglishLexicon>,
+        cfg: EngineConfig,
+    ) -> Self {
+        Engine {
+            keymap,
+            lex,
+            en,
+            cfg,
+            ctxs: HashMap::new(),
+            effects: vec![],
+            tick: 0,
+        }
+    }
+
+    pub fn set_lexicon(&mut self, lex: Arc<dyn Lexicon>) {
+        self.lex = lex;
+        for s in self.ctxs.values_mut() {
+            s.decoder.invalidate();
+        }
+    }
+
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub fn composition(&self, ctx: CtxId) -> String {
+        self.ctxs.get(&ctx).map(|s| s.text()).unwrap_or_default()
+    }
+
+    fn state_mut(&mut self, ctx: CtxId) -> &mut CtxState {
+        if !self.ctxs.contains_key(&ctx) && self.ctxs.len() >= self.cfg.max_contexts.max(1) {
+            let oldest = self
+                .ctxs
+                .iter()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&c, _)| c);
+            if let Some(c) = oldest {
+                self.ctxs.remove(&c);
+            }
+        }
+        let cc = self.cfg.context_chars;
+        let dc = &self.cfg.decode;
+        let tick = self.tick;
+        self.ctxs.entry(ctx).or_insert_with(|| CtxState {
+            context: ContextBuffer::new(cc),
+            decoder: Decoder::new(dc.clone()),
+            last_used: tick,
+            ..Default::default()
+        })
+    }
+
+    pub fn handle(&mut self, msg: ShellMsg) -> Response {
+        self.tick += 1;
+        if let Some(s) = self.ctxs.get_mut(&msg.ctx()) {
+            s.last_used = self.tick;
+        }
+        match msg {
+            ShellMsg::FocusIn { ctx, program, caps } => {
+                let s = self.state_mut(ctx);
+                s.program = program;
+                s.caps = caps;
+                pass_with(self.render(ctx))
+            }
+            ShellMsg::FocusOut { ctx } => {
+                if self.ctxs.get(&ctx).is_some_and(|s| !s.raw.is_empty()) {
+                    pass_with(self.commit(ctx, None))
+                } else {
+                    pass()
+                }
+            }
+            ShellMsg::Destroy { ctx } => {
+                self.ctxs.remove(&ctx);
+                pass()
+            }
+            ShellMsg::Surrounding { ctx, text, cursor } => {
+                if let Some(s) = self.ctxs.get_mut(&ctx) {
+                    let end = text.floor_char_boundary(cursor as usize);
+                    let chars = text[..end].chars().count();
+                    s.context.set_surrounding(&text, chars);
+                }
+                pass()
+            }
+            ShellMsg::Reset { ctx } => {
+                if let Some(s) = self.ctxs.get_mut(&ctx) {
+                    Self::clear(s);
+                }
+                pass_with(self.render(ctx))
+            }
+            ShellMsg::Key { ctx, key } => self.key(ctx, key),
+        }
+    }
+
+    fn key(&mut self, ctx: CtxId, key: KeyEvent) -> Response {
+        let s = self.state_mut(ctx);
+        if s.disabled() {
+            return pass();
+        }
+        let empty = s.raw.is_empty();
+
+        if key.mods & (mods::CTRL | mods::ALT | mods::SUPER) != 0 {
+            return if empty {
+                pass()
+            } else {
+                pass_with(self.commit(ctx, None))
+            };
+        }
+        if s.cand.is_some() {
+            return self.cand_key(ctx, key);
+        }
+
+        match key.named {
+            NamedKey::None => {}
+            _ if empty => return pass(),
+            NamedKey::Enter => return eat(self.commit(ctx, None)),
+            NamedKey::Escape => {
+                Self::clear(s);
+                return eat(self.render(ctx));
+            }
+            NamedKey::Backspace => {
+                if let Some(edit) = s.last_auto.take() {
+                    let from: String = edit
+                        .added
+                        .iter()
+                        .filter_map(|r| s.overrides.remove(&(r.start, r.end)))
+                        .map(|o| o.text)
+                        .collect();
+                    let to: String = edit.original.iter().map(|(_, t)| t.as_str()).collect();
+                    for (r, text) in edit.original {
+                        s.overrides.insert(
+                            (r.start, r.end),
+                            Override {
+                                text,
+                                locked: true,
+                                auto: false,
+                            },
+                        );
+                    }
+                    let (program, record) = s.meta();
+                    self.effects.push(Effect::AutoCorrectionReverted {
+                        ctx,
+                        program,
+                        from,
+                        to,
+                        record,
+                    });
+                } else if s.cursor > 0 {
+                    let r = s.deletion(s.cursor, true);
+                    s.remove_keys(r);
+                } else {
+                    return eat(vec![]);
+                }
+                return eat(self.changed(ctx));
+            }
+            NamedKey::Delete => {
+                if s.at_end() {
+                    return eat(vec![]);
+                }
+                s.last_auto = None;
+                let r = s.deletion(s.cursor, false);
+                s.remove_keys(r);
+                return eat(self.changed(ctx));
+            }
+            NamedKey::Tab => return eat(self.toggle_lang(ctx)),
+            NamedKey::Down => return eat(self.open_cands(ctx)),
+            NamedKey::Right if s.at_end() && s.ghost.is_some() => {
+                let ghost = s.ghost.take();
+                return eat(self.commit(ctx, ghost));
+            }
+            NamedKey::Left | NamedKey::Right | NamedKey::Home | NamedKey::End => {
+                s.cursor = match key.named {
+                    NamedKey::Left => s.prev_stop(),
+                    NamedKey::Right => s.next_stop(),
+                    NamedKey::Home => 0,
+                    _ => s.raw.len(),
+                };
+                s.last_auto = None;
+                return eat(self.render(ctx));
+            }
+            _ => return eat(vec![]),
+        }
+
+        let Some(c) = key.ch else { return pass() };
+        if c.is_control() {
+            return pass();
+        }
+        if !c.is_ascii() {
+            return if empty {
+                pass()
+            } else {
+                pass_with(self.commit(ctx, None))
+            };
+        }
+        if empty && let Some(p) = punct::fullwidth(c) {
+            return eat(self.commit(ctx, Some(p.into())));
+        }
+        if empty && (c == ' ' || (self.keymap.map(c).is_none() && !c.is_ascii_alphanumeric())) {
+            return pass();
+        }
+
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let hint = if c.is_ascii_uppercase() {
+            LangHint::En
+        } else {
+            LangHint::Auto
+        };
+        s.insert_key(RawKey { ch: c, hint });
+        s.last_auto = None;
+
+        if s.raw.len() > self.cfg.max_raw_keys {
+            let mut acts = self.commit_prefix(ctx);
+            if acts.is_empty() {
+                return eat(self.commit(ctx, None));
+            }
+            acts.extend(self.changed(ctx));
+            return eat(acts);
+        }
+        eat(self.changed(ctx))
+    }
+
+    fn cands_at_cursor(s: &CtxState, lex: &dyn Lexicon) -> Vec<Candidate> {
+        s.cand_anchor()
+            .map(|end| s.decoder.candidates_ending_at(&s.spans, lex, end))
+            .unwrap_or_default()
+    }
+
+    fn open_cands(&mut self, ctx: CtxId) -> Vec<Action> {
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let items = Self::cands_at_cursor(s, &*self.lex);
+        if !items.is_empty() {
+            s.cand = Some(CandMode { items, selected: 0 });
+        }
+        self.render(ctx)
+    }
+
+    fn cand_key(&mut self, ctx: CtxId, key: KeyEvent) -> Response {
+        let page = self.cfg.page_size.max(1);
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let Some(cm) = s.cand.as_mut() else {
+            return eat(vec![]);
+        };
+        let last = cm.items.len().saturating_sub(1);
+
+        let pick = match (key.named, key.ch) {
+            (NamedKey::Escape, _) => {
+                s.cand = None;
+                return eat(self.render(ctx));
+            }
+            (NamedKey::Down, _) => {
+                cm.selected = (cm.selected + 1).min(last);
+                return eat(self.render(ctx));
+            }
+            (NamedKey::Up, _) => {
+                cm.selected = cm.selected.saturating_sub(1);
+                return eat(self.render(ctx));
+            }
+            (NamedKey::PageDown, _) => {
+                cm.selected = ((cm.selected / page + 1) * page).min(last);
+                return eat(self.render(ctx));
+            }
+            (NamedKey::PageUp, _) => {
+                cm.selected = (cm.selected / page).saturating_sub(1) * page;
+                return eat(self.render(ctx));
+            }
+            (NamedKey::Left | NamedKey::Right, _) => {
+                s.cursor = if key.named == NamedKey::Left {
+                    s.prev_stop()
+                } else {
+                    s.next_stop()
+                };
+                let items = Self::cands_at_cursor(s, &*self.lex);
+                s.cand = (!items.is_empty()).then_some(CandMode { items, selected: 0 });
+                return eat(self.render(ctx));
+            }
+            (NamedKey::Enter, _) | (NamedKey::None, Some(' ')) => {
+                cm.items.get(cm.selected).cloned()
+            }
+            (NamedKey::None, Some(c @ '1'..='9')) => {
+                let base = cm.selected / page * page;
+                cm.items.get(base + (c as usize - '1' as usize)).cloned()
+            }
+            _ => None,
+        };
+
+        let Some(c) = pick else {
+            return eat(vec![]);
+        };
+        let (range, text) = s.bind_into_word(&c);
+        s.clear_overlapping(&range, false);
+        s.overrides.insert(
+            (range.start, range.end),
+            Override {
+                text,
+                locked: true,
+                auto: false,
+            },
+        );
+        s.cand = None;
+        s.last_auto = None;
+        let zhuyin = s.zhuyin_of(&c.raw);
+        let (program, record) = s.meta();
+        self.effects.push(Effect::CandidateChosen {
+            ctx,
+            program,
+            zhuyin,
+            chosen: c.text,
+            record,
+        });
+        eat(self.changed(ctx))
+    }
+
+    fn toggle_lang(&mut self, ctx: CtxId) -> Vec<Action> {
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let Some(i) = s.seg_before_cursor(|g| !g.text.trim().is_empty()) else {
+            return vec![];
+        };
+        let target = s.segments[i].clone();
+        let is_punct = s.raw[target.raw.clone()]
+            .iter()
+            .all(|k| k.hint != LangHint::En && punct::fullwidth(k.ch).is_some());
+        let to_english = target.kind == SegKind::Zh || is_punct;
+        let mut range = target.raw.clone();
+        let forced_en = |k: &RawKey| k.hint == LangHint::En;
+        if !to_english && s.raw[range.clone()].iter().all(forced_en) {
+            while range.start > 0 && forced_en(&s.raw[range.start - 1]) {
+                range.start -= 1;
+            }
+            while range.end < s.raw.len() && forced_en(&s.raw[range.end]) {
+                range.end += 1;
+            }
+        }
+        let hint = if to_english {
+            LangHint::En
+        } else {
+            LangHint::Zh
+        };
+        for k in &mut s.raw[range.clone()] {
+            k.hint = hint;
+        }
+        s.clear_overlapping(&range, false);
+        s.last_auto = None;
+        let (program, record) = s.meta();
+        self.effects.push(Effect::LangToggled {
+            ctx,
+            program,
+            to_english,
+            record,
+        });
+        self.changed(ctx)
+    }
+
+    fn changed(&mut self, ctx: CtxId) -> Vec<Action> {
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        s.generation += 1;
+        s.ghost = None;
+        Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
+        if self.cfg.enable_llm && s.record() && !s.raw.is_empty() {
+            let job = Self::make_job(ctx, s, &*self.lex, self.cfg.max_llm_candidates);
+            self.effects.push(Effect::Llm(job));
+        }
+        self.render(ctx)
+    }
+
+    fn recompute(
+        s: &mut CtxState,
+        km: &dyn Keymap,
+        lex: &dyn Lexicon,
+        en: &EnglishLexicon,
+        costs: &Costs,
+    ) {
+        let spans = segment(&s.raw, km, en, costs);
+        let locks = s.locks(true);
+        let mut segs = s.decoder.decode(&spans, lex, &locks);
+        for g in &mut segs {
+            if let Some(o) = s.overrides.get(&(g.raw.start, g.raw.end)) {
+                g.text = o.text.clone();
+                g.locked = o.locked;
+                g.auto_corrected = o.auto;
+            }
+        }
+        s.segments = segs;
+
+        let n = s.raw.len();
+        let mut inside = vec![false; n + 1];
+        for sp in spans
+            .iter()
+            .filter(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)))
+        {
+            for flag in &mut inside[sp.start + 1..sp.end] {
+                *flag = true;
+            }
+        }
+        s.stops = (0..=n).filter(|&i| !inside[i]).collect();
+        s.cursor = s.cursor.min(n);
+        s.spans = spans;
+
+        if s.cand.is_some() {
+            let items = Self::cands_at_cursor(s, lex);
+            match &mut s.cand {
+                Some(c) if !items.is_empty() => {
+                    c.selected = c.selected.min(items.len() - 1);
+                    c.items = items;
+                }
+                _ => s.cand = None,
+            }
+        }
+    }
+
+    fn make_job(ctx: CtxId, s: &mut CtxState, lex: &dyn Lexicon, max: usize) -> LlmJob {
+        let mut candidates = vec![s.text()];
+        let mut job_alts = vec![None];
+        if max > 1 {
+            let pending: Vec<(&Range<usize>, &str)> = s
+                .segments
+                .iter()
+                .filter(|g| g.pending)
+                .map(|g| (&g.raw, g.text.as_str()))
+                .collect();
+            for sent in s.decoder.nbest(&s.spans, lex, &s.locks(false), max * 2) {
+                if candidates.len() >= max {
+                    break;
+                }
+                let keeps_pending = sent
+                    .iter()
+                    .filter(|g| g.pending)
+                    .all(|g| pending.contains(&(&g.raw, g.text.as_str())));
+                if !keeps_pending {
+                    continue;
+                }
+                let text: String = sent.iter().map(|g| s.seg_text(g)).collect();
+                if candidates.contains(&text) {
+                    continue;
+                }
+                candidates.push(text);
+                job_alts.push(Some(
+                    sent.iter()
+                        .filter(|g| g.kind == SegKind::Zh && !g.pending && !g.locked)
+                        .map(|g| (g.raw.clone(), g.text.clone()))
+                        .collect(),
+                ));
+            }
+        }
+        s.job_alts = job_alts;
+
+        LlmJob {
+            ctx,
+            generation: s.generation,
+            context: s.context.text().to_string(),
+            candidates,
+            want_prediction: s.at_end() && !s.segments.last().is_some_and(|g| g.pending),
+        }
+    }
+
+    pub fn apply_llm(&mut self, res: LlmResult) -> Option<Vec<Action>> {
+        let s = self.ctxs.get_mut(&res.ctx)?;
+        if res.generation != s.generation || s.raw.is_empty() {
+            return None;
+        }
+        let mut changed = false;
+        if let Some(Some(chosen)) = res
+            .best
+            .filter(|&b| b > 0)
+            .and_then(|b| s.job_alts.get(b).cloned())
+        {
+            let diffs: Vec<(Range<usize>, String)> = chosen
+                .into_iter()
+                .filter(|(r, t)| !s.segments.iter().any(|g| g.raw == *r && g.text == *t))
+                .filter(|(r, _)| {
+                    !s.overrides
+                        .iter()
+                        .any(|(&(b, e), o)| o.locked && overlaps(&(b..e), r))
+                })
+                .collect();
+            if !diffs.is_empty() {
+                let original: Vec<(Range<usize>, String)> = s
+                    .segments
+                    .iter()
+                    .filter(|g| diffs.iter().any(|(r, _)| overlaps(&g.raw, r)))
+                    .map(|g| (g.raw.clone(), g.text.clone()))
+                    .collect();
+                for (r, text) in &diffs {
+                    s.clear_overlapping(r, true);
+                    s.overrides.insert(
+                        (r.start, r.end),
+                        Override {
+                            text: text.clone(),
+                            locked: false,
+                            auto: true,
+                        },
+                    );
+                }
+                s.last_auto = Some(AutoEdit {
+                    added: diffs.into_iter().map(|(r, _)| r).collect(),
+                    original,
+                });
+                changed = true;
+            }
+        }
+        if s.at_end()
+            && let Some(ghost) = res
+                .ghost
+                .map(|g| g.chars().filter(|c| !c.is_control()).collect::<String>())
+                .filter(|g| !g.is_empty())
+        {
+            s.ghost = Some(ghost);
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
+        Some(self.render(res.ctx))
+    }
+
+    fn render(&self, ctx: CtxId) -> Vec<Action> {
+        let Some(s) = self.ctxs.get(&ctx) else {
+            return vec![];
+        };
+        let selected = s.cand.as_ref().and_then(|c| c.items.get(c.selected));
+        let mut segments = Vec::new();
+        let mut cursor = 0usize;
+        for g in &s.segments {
+            let mut st = style::UNDERLINE;
+            if g.auto_corrected {
+                st |= style::AUTO_CORRECTED;
+            }
+            if selected.is_some_and(|c| overlaps(&g.raw, &c.raw)) {
+                st |= style::HIGHLIGHT;
+            }
+            let text = s.seg_text(g);
+            if g.raw.end <= s.cursor {
+                cursor += text.len();
+            } else if g.raw.start < s.cursor {
+                let k = s.cursor_chars_in(g, &text);
+                cursor += text.chars().take(k).map(char::len_utf8).sum::<usize>();
+            }
+            segments.push(PreeditSeg { text, style: st });
+        }
+        if s.at_end()
+            && let Some(gh) = &s.ghost
+        {
+            segments.push(PreeditSeg {
+                text: gh.clone(),
+                style: style::GHOST,
+            });
+        }
+        let page = self.cfg.page_size.max(1);
+        let cands = match &s.cand {
+            Some(c) => {
+                let base = c.selected / page * page;
+                Action::Candidates {
+                    items: c
+                        .items
+                        .iter()
+                        .skip(base)
+                        .take(page)
+                        .map(|x| x.text.clone())
+                        .collect(),
+                    selected: (c.selected - base) as u32,
+                }
+            }
+            None => Action::Candidates {
+                items: vec![],
+                selected: 0,
+            },
+        };
+        vec![
+            Action::Preedit {
+                segments,
+                cursor: cursor as u32,
+            },
+            cands,
+        ]
+    }
+
+    fn commit(&mut self, ctx: CtxId, extra: Option<String>) -> Vec<Action> {
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let mut text = s.text();
+        if let Some(e) = extra {
+            text.push_str(&e);
+        }
+        let words = s.words(&s.segments);
+        s.context.push_committed(&text);
+        let (program, record) = s.meta();
+        Self::clear(s);
+        let mut acts = vec![];
+        if !text.is_empty() {
+            self.effects.push(Effect::Committed {
+                ctx,
+                program,
+                text: text.clone(),
+                words,
+                record,
+            });
+            acts.push(Action::Commit(text));
+        }
+        acts.extend(self.render(ctx));
+        acts
+    }
+
+    fn commit_prefix(&mut self, ctx: CtxId) -> Vec<Action> {
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
+        let Some((last, prefix)) = s.segments.split_last() else {
+            return vec![];
+        };
+        if prefix.is_empty() {
+            return vec![];
+        }
+        let cut = last.raw.start;
+        let text: String = prefix.iter().map(|g| s.seg_text(g)).collect();
+        let words = s.words(prefix);
+        s.raw.drain(..cut);
+        s.cursor = s.cursor.saturating_sub(cut);
+        s.overrides = s
+            .overrides
+            .drain()
+            .filter(|((b, _), _)| *b >= cut)
+            .map(|((b, e), o)| ((b - cut, e - cut), o))
+            .collect();
+        s.last_auto = None;
+        s.cand = None;
+        s.decoder.invalidate();
+        s.context.push_committed(&text);
+        let (program, record) = s.meta();
+        self.effects.push(Effect::Committed {
+            ctx,
+            program,
+            text: text.clone(),
+            words,
+            record,
+        });
+        vec![Action::Commit(text)]
+    }
+
+    fn clear(s: &mut CtxState) {
+        s.raw.clear();
+        s.cursor = 0;
+        s.stops.clear();
+        s.spans.clear();
+        s.overrides.clear();
+        s.segments.clear();
+        s.cand = None;
+        s.ghost = None;
+        s.last_auto = None;
+        s.job_alts.clear();
+        s.generation += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::Dachen;
+    use crate::lexicon::MemLexicon;
+
+    const CTX: CtxId = 1;
+    const LEX: &str = "你\tㄋㄧˇ\t10\n妳\tㄋㄧˇ\t5\n好\tㄏㄠˇ\t10\n你好\tㄋㄧˇ ㄏㄠˇ\t50\n";
+    const LEX_SPLIT: &str = "你\tㄋㄧˇ\t10\n妳\tㄋㄧˇ\t5\n好\tㄏㄠˇ\t10\n郝\tㄏㄠˇ\t1\n";
+
+    fn lex(src: &str) -> Arc<dyn Lexicon> {
+        Arc::new(MemLexicon::from_tsv(src).unwrap())
+    }
+
+    fn engine_with(src: &str, cfg: EngineConfig) -> Engine {
+        let mut e = Engine::new(
+            Box::new(Dachen),
+            lex(src),
+            Arc::new(EnglishLexicon::default()),
+            cfg,
+        );
+        focus(&mut e, 0);
+        e
+    }
+
+    fn engine() -> Engine {
+        engine_with(LEX, EngineConfig::default())
+    }
+
+    fn focus(e: &mut Engine, caps: u32) {
+        e.handle(ShellMsg::FocusIn {
+            ctx: CTX,
+            program: "test".into(),
+            caps,
+        });
+    }
+
+    fn press(e: &mut Engine, key: KeyEvent) -> Response {
+        e.handle(ShellMsg::Key { ctx: CTX, key })
+    }
+
+    fn named(e: &mut Engine, k: NamedKey) -> Response {
+        press(e, KeyEvent::named(k))
+    }
+
+    fn type_str(e: &mut Engine, s: &str) {
+        for c in s.chars() {
+            press(e, KeyEvent::char(c));
+        }
+    }
+
+    fn preedit_cursor(r: &Response) -> u32 {
+        r.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Preedit { cursor, .. } => Some(*cursor),
+                _ => None,
+            })
+            .expect("沒有 Preedit")
+    }
+
+    fn last_job(e: &mut Engine) -> LlmJob {
+        e.take_effects()
+            .into_iter()
+            .rev()
+            .find_map(|f| match f {
+                Effect::Llm(j) => Some(j),
+                _ => None,
+            })
+            .expect("沒有 LLM 工作")
+    }
+
+    fn auto_correct_ni(e: &mut Engine) {
+        type_str(e, "su3");
+        let job = last_job(e);
+        let best = job.candidates.iter().position(|c| c == "妳");
+        assert!(best.is_some(), "候選應包含 妳：{:?}", job.candidates);
+        let res = LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        assert_eq!(e.composition(CTX), "妳");
+    }
+
+    #[test]
+    fn tone_key_converts_syllable_and_pending_shows_raw_keys() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl");
+        assert_eq!(e.composition(CTX), "你cl");
+        type_str(&mut e, "3");
+        assert_eq!(e.composition(CTX), "你好");
+    }
+
+    #[test]
+    fn enter_commits_and_records_effect() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        e.take_effects();
+        let r = named(&mut e, NamedKey::Enter);
+        assert!(r.handled);
+        assert!(r.actions.contains(&Action::Commit("你好".into())));
+        assert_eq!(e.composition(CTX), "");
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::Committed { text, record: true, .. } if text == "你好"
+        )));
+    }
+
+    #[test]
+    fn keys_pass_through_when_composition_is_empty() {
+        let mut e = engine();
+        assert!(!named(&mut e, NamedKey::Enter).handled);
+        assert!(!press(&mut e, KeyEvent::char(' ')).handled);
+        assert!(!named(&mut e, NamedKey::Left).handled);
+    }
+
+    #[test]
+    fn password_field_disables_engine() {
+        let mut e = engine();
+        focus(&mut e, caps::PASSWORD);
+        assert!(!press(&mut e, KeyEvent::char('s')).handled);
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn chosen_candidate_survives_resegmentation() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(e.composition(CTX), "妳");
+        type_str(&mut e, "cl3");
+        assert_eq!(e.composition(CTX), "妳好");
+    }
+
+    #[test]
+    fn backspace_right_after_auto_correction_reverts_it() {
+        let mut e = engine();
+        auto_correct_ni(&mut e);
+        e.take_effects();
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::AutoCorrectionReverted { from, to, .. } if from == "妳" && to == "你"
+        )));
+    }
+
+    #[test]
+    fn backspace_after_more_typing_deletes_instead_of_reverting() {
+        let mut e = engine();
+        auto_correct_ni(&mut e);
+        type_str(&mut e, "c");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "妳");
+    }
+
+    #[test]
+    fn stale_llm_result_is_dropped() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        let old = last_job(&mut e);
+        type_str(&mut e, "c");
+        let res = LlmResult {
+            best: Some(1),
+            ghost: Some("！".into()),
+            ..LlmResult::empty(&old)
+        };
+        assert!(e.apply_llm(res).is_none());
+    }
+
+    #[test]
+    fn empty_ghost_is_ignored() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let res = LlmResult {
+            ghost: Some(String::new()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_none());
+    }
+
+    #[test]
+    fn surrounding_cursor_inside_a_char_does_not_panic() {
+        let mut e = engine();
+        for cursor in [1, 99] {
+            e.handle(ShellMsg::Surrounding {
+                ctx: CTX,
+                text: "你".into(),
+                cursor,
+            });
+        }
+    }
+
+    #[test]
+    fn composition_length_is_bounded() {
+        let mut e = engine_with(
+            LEX,
+            EngineConfig {
+                max_raw_keys: 3,
+                ..EngineConfig::default()
+            },
+        );
+        for c in "ABCDEFGH".chars() {
+            press(&mut e, KeyEvent::char(c));
+            assert!(e.composition(CTX).chars().count() <= 3);
+        }
+    }
+
+    #[test]
+    fn set_lexicon_invalidates_decoder_cache() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        assert_eq!(e.composition(CTX), "你");
+        e.set_lexicon(lex("妳\tㄋㄧˇ\t1\n好\tㄏㄠˇ\t1\n八八\tㄅㄚ ㄅㄚ\t1\n"));
+        type_str(&mut e, "cl3");
+        assert_eq!(e.composition(CTX), "妳好");
+    }
+
+    #[test]
+    fn left_moves_by_syllable_and_preedit_cursor_follows() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        assert_eq!(
+            preedit_cursor(&named(&mut e, NamedKey::Left)),
+            "你".len() as u32
+        );
+        assert_eq!(preedit_cursor(&named(&mut e, NamedKey::Left)), 0);
+        assert_eq!(preedit_cursor(&named(&mut e, NamedKey::Left)), 0);
+        assert_eq!(
+            preedit_cursor(&named(&mut e, NamedKey::End)),
+            "你好".len() as u32
+        );
+    }
+
+    #[test]
+    fn typing_after_home_inserts_at_front() {
+        let mut e = engine();
+        type_str(&mut e, "cl3");
+        named(&mut e, NamedKey::Home);
+        type_str(&mut e, "su3");
+        assert_eq!(e.composition(CTX), "你好");
+    }
+
+    #[test]
+    fn preedit_cursor_counts_raw_keys_of_pending_syllable() {
+        let mut e = engine();
+        type_str(&mut e, "cl3");
+        named(&mut e, NamedKey::Home);
+        press(&mut e, KeyEvent::char('s'));
+        let r = press(&mut e, KeyEvent::char('u'));
+        assert_eq!(e.composition(CTX), "su好");
+        assert_eq!(preedit_cursor(&r), 2);
+    }
+
+    #[test]
+    fn delete_removes_char_after_cursor() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        named(&mut e, NamedKey::Home);
+        named(&mut e, NamedKey::Delete);
+        assert_eq!(e.composition(CTX), "好");
+        named(&mut e, NamedKey::End);
+        assert!(named(&mut e, NamedKey::Delete).handled);
+        assert_eq!(e.composition(CTX), "好");
+    }
+
+    #[test]
+    fn backspace_removes_whole_converted_char() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn backspace_removes_single_key_of_pending_syllable() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你c");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn backspace_removes_single_char_of_english_word() {
+        let mut e = engine();
+        type_str(&mut e, "Hello");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "Hell");
+    }
+
+    #[test]
+    fn backspace_in_middle_removes_char_before_cursor() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "好");
+        assert_eq!(e.ctxs[&CTX].cursor, 0);
+    }
+
+    #[test]
+    fn backspace_after_chosen_candidate_removes_it() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        type_str(&mut e, "cl3");
+        assert_eq!(e.composition(CTX), "妳好");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "妳");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn punctuation_on_empty_composition_commits_fullwidth() {
+        let mut e = engine();
+        let r = press(&mut e, KeyEvent::char('<'));
+        assert!(r.handled);
+        assert!(r.actions.contains(&Action::Commit("，".into())));
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn punctuation_joins_composition_and_commits_with_it() {
+        let mut e = engine();
+        type_str(&mut e, "su3!cl3?");
+        assert_eq!(e.composition(CTX), "你！好？");
+        let r = named(&mut e, NamedKey::Enter);
+        assert!(r.actions.contains(&Action::Commit("你！好？".into())));
+    }
+
+    #[test]
+    fn comma_and_period_keys_stay_zhuyin() {
+        let mut e = engine();
+        type_str(&mut e, "su3,.");
+        assert_eq!(e.composition(CTX), "你,.");
+    }
+
+    #[test]
+    fn backspace_removes_punctuation() {
+        let mut e = engine();
+        type_str(&mut e, "su3>");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+    }
+
+    #[test]
+    fn tab_toggles_punctuation_width() {
+        let mut e = engine();
+        type_str(&mut e, "su3?");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "你?");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "你？");
+    }
+
+    #[test]
+    fn punctuation_is_not_recorded_as_a_word() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3>");
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::Committed { words, .. } if words == &["你好".to_string()]
+        )));
+    }
+
+    #[test]
+    fn backspace_at_start_does_nothing() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Home);
+        assert!(named(&mut e, NamedKey::Backspace).handled);
+        assert_eq!(e.composition(CTX), "你");
+    }
+
+    #[test]
+    fn edit_before_chosen_word_keeps_it_locked() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        named(&mut e, NamedKey::Home);
+        type_str(&mut e, "cl3");
+        assert_eq!(e.composition(CTX), "好妳");
+    }
+
+    #[test]
+    fn ghost_only_requested_and_shown_at_end() {
+        let mut e = engine();
+        type_str(&mut e, "cl3");
+        named(&mut e, NamedKey::Home);
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        assert!(!job.want_prediction);
+        let res = LlmResult {
+            ghost: Some("！".into()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_none());
+
+        named(&mut e, NamedKey::End);
+        named(&mut e, NamedKey::Backspace);
+        type_str(&mut e, "3");
+        assert!(last_job(&mut e).want_prediction);
+    }
+
+    #[test]
+    fn ghost_not_requested_while_last_syllable_is_pending() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl");
+        assert!(!last_job(&mut e).want_prediction);
+        type_str(&mut e, "3");
+        assert!(last_job(&mut e).want_prediction);
+    }
+
+    #[test]
+    fn llm_candidates_are_whole_sentence_nbest() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        assert_eq!(
+            last_job(&mut e).candidates,
+            ["你好", "妳好", "你郝", "妳郝"]
+        );
+    }
+
+    #[test]
+    fn llm_candidates_respect_limit() {
+        let mut e = engine_with(
+            LEX_SPLIT,
+            EngineConfig {
+                max_llm_candidates: 2,
+                ..EngineConfig::default()
+            },
+        );
+        type_str(&mut e, "su3cl3");
+        assert_eq!(last_job(&mut e).candidates, ["你好", "妳好"]);
+    }
+    const LEX_WORD: &str =
+        "天氣\tㄊㄧㄢ ㄑㄧˋ\t50\n天\tㄊㄧㄢ\t10\n添\tㄊㄧㄢ\t5\n氣\tㄑㄧˋ\t10\n器\tㄑㄧˋ\t5\n";
+
+    fn segment_texts(e: &Engine) -> Vec<String> {
+        e.ctxs[&CTX]
+            .segments
+            .iter()
+            .map(|g| g.text.clone())
+            .collect()
+    }
+
+    fn candidate_items(r: &Response) -> Vec<String> {
+        r.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Candidates { items, .. } => Some(items.clone()),
+                _ => None,
+            })
+            .expect("沒有 Candidates")
+    }
+
+    #[test]
+    fn segment_penalty_groups_characters_into_words() {
+        let src = format!("{LEX_SPLIT}你好\tㄋㄧˇ ㄏㄠˇ\t3\n");
+        let mut e = engine_with(&src, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        assert_eq!(segment_texts(&e), ["你好"]);
+
+        let mut flat = engine_with(
+            &src,
+            EngineConfig {
+                decode: DecodeConfig::default(),
+                ..EngineConfig::default()
+            },
+        );
+        type_str(&mut flat, "su3cl3");
+        assert_eq!(segment_texts(&flat), ["你", "好"]);
+    }
+
+    #[test]
+    fn candidate_window_lists_words_ending_at_cursor() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        assert_eq!(segment_texts(&e), ["天氣"]);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["天氣", "氣", "器"]);
+        named(&mut e, NamedKey::Escape);
+        named(&mut e, NamedKey::Left);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["天", "添"]);
+    }
+
+    #[test]
+    fn editing_one_char_keeps_word_bound() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(segment_texts(&e), ["添氣"]);
+        assert!(e.ctxs[&CTX].segments[0].locked);
+
+        named(&mut e, NamedKey::End);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('3'));
+        assert_eq!(segment_texts(&e), ["添器"]);
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::CandidateChosen { zhuyin, chosen, .. } if zhuyin == "ㄑㄧˋ" && chosen == "器"
+        )));
+    }
+
+    #[test]
+    fn candidate_window_follows_cursor_with_arrows() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Down);
+        let r = named(&mut e, NamedKey::Left);
+        assert_eq!(candidate_items(&r), ["天", "添"]);
+    }
+
+    #[test]
+    fn llm_can_change_several_words_and_backspace_reverts_all() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        let job = last_job(&mut e);
+        let best = job.candidates.iter().position(|c| c == "妳郝");
+        let res = LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        assert_eq!(e.composition(CTX), "妳郝");
+
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你好");
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::AutoCorrectionReverted { from, to, .. } if from == "妳郝" && to == "你好"
+        )));
+    }
+
+    #[test]
+    fn llm_candidates_keep_locked_words() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        type_str(&mut e, "cl3");
+        assert_eq!(last_job(&mut e).candidates, ["妳好", "妳郝"]);
+    }
+
+    #[test]
+    fn inserting_inside_a_bound_word_keeps_both_halves() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(segment_texts(&e), ["添氣"]);
+        type_str(&mut e, "wu0 ");
+        assert_eq!(e.composition(CTX), "添天氣");
+        assert!(e.ctxs[&CTX].segments[0].locked);
+    }
+
+    #[test]
+    fn deleting_inside_a_bound_word_keeps_the_rest() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        named(&mut e, NamedKey::End);
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "添");
+        assert!(e.ctxs[&CTX].segments[0].locked);
+    }
+
+    #[test]
+    fn toggling_back_to_chinese_covers_the_whole_toggled_run() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "su3");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "你");
+    }
+
+    #[test]
+    fn tab_skips_trailing_space_and_toggles_the_word() {
+        let mut e = engine_with(LEX, EngineConfig::default());
+        type_str(&mut e, "su3 ");
+        let before = e.composition(CTX);
+        named(&mut e, NamedKey::Tab);
+        assert_ne!(e.composition(CTX), before);
+        assert!(e.composition(CTX).starts_with("su3"));
+    }
+
+    #[test]
+    fn least_recently_used_context_is_evicted_at_the_limit() {
+        let mut e = engine_with(
+            LEX,
+            EngineConfig {
+                max_contexts: 2,
+                ..EngineConfig::default()
+            },
+        );
+        let key = |e: &mut Engine, ctx, c| {
+            e.handle(ShellMsg::Key {
+                ctx,
+                key: KeyEvent::char(c),
+            })
+        };
+        key(&mut e, 2, 's');
+        key(&mut e, CTX, 's');
+        key(&mut e, 3, 's');
+        assert_eq!(e.ctxs.len(), 2);
+        assert_eq!(e.composition(CTX), "s");
+        assert_eq!(e.composition(3), "s");
+        assert_eq!(e.composition(2), "");
+    }
+
+    fn committed(e: &mut Engine) -> Vec<(Vec<String>, bool)> {
+        e.take_effects()
+            .into_iter()
+            .filter_map(|f| match f {
+                Effect::Committed { words, record, .. } => Some((words, record)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn commit_reports_chinese_words_without_raw_keys() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        press(&mut e, KeyEvent::char('A'));
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["天氣".to_string()], true)]);
+    }
+
+    #[test]
+    fn pending_and_ascii_segments_are_not_words() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl");
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], true)]);
+    }
+
+    #[test]
+    fn terminals_are_not_recorded_or_sent_to_the_llm() {
+        let mut e = engine();
+        focus(&mut e, caps::TERMINAL);
+        type_str(&mut e, "su3");
+        assert!(!e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], false)]);
+    }
+
+    #[test]
+    fn ghost_text_is_stripped_of_control_characters() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let res = LlmResult {
+            ghost: Some("天\0氣\n\t".into()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        let r = named(&mut e, NamedKey::Right);
+        assert!(r.actions.contains(&Action::Commit("你天氣".into())));
+
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let res = LlmResult {
+            ghost: Some("\0\n".into()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_none());
+    }
+}

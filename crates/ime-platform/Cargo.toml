@@ -1,0 +1,17 @@
+[package]
+name = "ime-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+keyring = { workspace = true, optional = true }
+zeroize.workspace = true
+
+[features]
+default = ["keyring"]
+keyring = ["dep:keyring"]
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

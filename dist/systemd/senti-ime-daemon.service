@@ -1,0 +1,31 @@
+[Unit]
+Description=Senti IME daemon
+Documentation=https://github.com/baihufox3210/senti-ime
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStartPre=+/usr/bin/mkdir -p -m 700 %h/.local/share/senti-ime %h/.config/senti-ime
+ExecStart=/usr/bin/senti-ime-daemon
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/senti-ime %h/.config/senti-ime %t
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

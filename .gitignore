@@ -1,6 +1,30 @@
-/target
-/.senti-ime/
+/target/
+**/*.rs.bk
 
-__pycache__/
+shells/fcitx5/build/
+/build/
+*.o
+*.so
+*.a
 
-/models/**/training-checkpoint.npz
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+.DS_Store
+Thumbs.db
+
+.env
+.env.*
+*.local.toml
+
+/data/*
+!/data/*.sample.*
+
+/dist/arch/src/
+/dist/arch/pkg/
+/dist/arch/*.pkg.tar.*
+/dist/arch/*.csv
+/dist/arch/*.gguf

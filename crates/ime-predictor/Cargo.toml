@@ -1,0 +1,14 @@
+[package]
+name = "ime-predictor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ime-core.workspace = true
+ime-protocol.workspace = true
+llama-cpp-2 = { workspace = true, optional = true }
+
+[features]
+default = []
+llama = ["dep:llama-cpp-2"]
