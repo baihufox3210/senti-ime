@@ -885,7 +885,7 @@ impl Engine {
             generation: s.generation,
             context: s.context.text().to_string(),
             candidates,
-            want_prediction: s.at_end(),
+            want_prediction: s.at_end() && !s.segments.last().is_some_and(|g| g.pending),
         }
     }
 
@@ -1500,6 +1500,15 @@ mod tests {
 
         named(&mut e, NamedKey::End);
         named(&mut e, NamedKey::Backspace);
+        type_str(&mut e, "3");
+        assert!(last_job(&mut e).want_prediction);
+    }
+
+    #[test]
+    fn ghost_not_requested_while_last_syllable_is_pending() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl");
+        assert!(!last_job(&mut e).want_prediction);
         type_str(&mut e, "3");
         assert!(last_job(&mut e).want_prediction);
     }
