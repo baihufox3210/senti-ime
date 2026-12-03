@@ -1,9 +1,7 @@
 use ime_core::decoder::{Decoder, split_words};
 use ime_core::llm::LlmResult;
 use ime_core::segment::segment;
-use ime_core::{
-    Dachen, Effect, Engine, EngineConfig, EnglishLexicon, LexiconError, MemLexicon, raw_from_str,
-};
+use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon, raw_from_str};
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
 use ime_platform::{FileKeyStore, KeyStore, SystemKeyStore, harden_process, paths, transport};
 use ime_predictor::{
@@ -14,14 +12,17 @@ use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 const SAMPLE_LEX: &str = include_str!("../../../data/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/english.sample.txt");
 
 const BOOST_SCALE: f32 = 0.5;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_EVERY: u32 = 20;
 const HISTORY_FILE: &str = "history.log";
 const HISTORY_KEY: &str = "history";
@@ -113,7 +114,6 @@ fn load_text(explicit: Option<&Path>, name: &str, fallback: &str) -> io::Result<
 }
 
 struct Lexicons {
-    source: String,
     base: MemLexicon,
     english: Arc<EnglishLexicon>,
     cfg: EngineConfig,
@@ -126,15 +126,13 @@ impl Lexicons {
         split_words(&segs, text).unwrap_or_default()
     }
 
-    fn boosted(&self, recorder: Option<&Recorder>) -> Result<MemLexicon, LexiconError> {
-        let mut lex = MemLexicon::from_tsv(&self.source)?;
-        if let Some(rec) = recorder {
-            match rec.lexicon_boost(BOOST_SCALE, |raw, text| self.split(raw, text)) {
-                Ok(boost) => lex.set_boost(boost),
-                Err(e) => log!("讀取個人詞頻失敗，暫不套用：{e}"),
-            }
-        }
-        Ok(lex)
+    fn boosted(&self, recorder: Option<&Recorder>) -> MemLexicon {
+        let boost = recorder.and_then(|rec| {
+            rec.lexicon_boost(BOOST_SCALE, |raw, text| self.split(raw, text))
+                .inspect_err(|e| log!("讀取個人詞頻失敗，暫不套用：{e}"))
+                .ok()
+        });
+        self.base.with_boost(boost.unwrap_or_default())
     }
 }
 
@@ -228,22 +226,17 @@ fn bind(endpoint: &str) -> io::Result<transport::Listener> {
 
 type Writer = Arc<Mutex<transport::Stream>>;
 
-struct Shared {
-    engine: Mutex<Engine>,
-    writers: Mutex<HashMap<CtxId, Writer>>,
-    predictor: PredictorHandle,
-    history: Option<Sender<Effect>>,
+struct Route {
+    writer: Writer,
+    external: CtxId,
 }
 
-fn msg_ctx(m: &ShellMsg) -> CtxId {
-    match m {
-        ShellMsg::FocusIn { ctx, .. }
-        | ShellMsg::FocusOut { ctx }
-        | ShellMsg::Key { ctx, .. }
-        | ShellMsg::Surrounding { ctx, .. }
-        | ShellMsg::Reset { ctx }
-        | ShellMsg::Destroy { ctx } => *ctx,
-    }
+struct Shared {
+    engine: Mutex<Engine>,
+    routes: Mutex<HashMap<CtxId, Route>>,
+    next_ctx: AtomicU64,
+    predictor: PredictorHandle,
+    history: Option<Sender<Effect>>,
 }
 
 fn to_event(eff: Effect) -> Option<(HistoryEvent, bool)> {
@@ -311,22 +304,35 @@ fn dispatch(shared: &Shared, effects: Vec<Effect>) {
 }
 
 fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
+    let mut ids: HashMap<CtxId, CtxId> = HashMap::new();
     let result = (|| -> io::Result<()> {
         loop {
-            let Frame::Request { id, msg } = read_frame(&mut reader)? else {
+            let Frame::Request { id, mut msg } = read_frame(&mut reader)? else {
                 continue;
             };
-            let ctx = msg_ctx(&msg);
+            let external = msg.ctx();
+            let ctx = *ids
+                .entry(external)
+                .or_insert_with(|| shared.next_ctx.fetch_add(1, Ordering::Relaxed));
+            *msg.ctx_mut() = ctx;
             match msg {
                 ShellMsg::Destroy { .. } => {
-                    lock(&shared.writers).remove(&ctx);
+                    ids.remove(&external);
+                    lock(&shared.routes).remove(&ctx);
                     shared.predictor.cancel(ctx);
                 }
                 ShellMsg::FocusOut { .. } => shared.predictor.cancel(ctx),
                 _ => {
-                    lock(&shared.writers).insert(ctx, Arc::clone(&writer));
+                    lock(&shared.routes).insert(
+                        ctx,
+                        Route {
+                            writer: Arc::clone(&writer),
+                            external,
+                        },
+                    );
                 }
             }
             let (resp, effects) = {
@@ -338,7 +344,12 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
             dispatch(shared, effects);
         }
     })();
-    lock(&shared.writers).retain(|_, w| !Arc::ptr_eq(w, &writer));
+    lock(&shared.routes).retain(|_, r| !Arc::ptr_eq(&r.writer, &writer));
+    let mut engine = lock(&shared.engine);
+    for ctx in ids.into_values() {
+        shared.predictor.cancel(ctx);
+        engine.handle(ShellMsg::Destroy { ctx });
+    }
     result
 }
 
@@ -347,9 +358,17 @@ fn apply_result(shared: &Shared, res: LlmResult) {
     let Some(actions) = lock(&shared.engine).apply_llm(res) else {
         return;
     };
-    let writer = lock(&shared.writers).get(&ctx).cloned();
-    if let Some(w) = writer
-        && let Err(e) = write_frame(&mut *lock(&w), &Frame::Push { ctx, actions })
+    let route = lock(&shared.routes)
+        .get(&ctx)
+        .map(|r| (Arc::clone(&r.writer), r.external));
+    if let Some((w, external)) = route
+        && let Err(e) = write_frame(
+            &mut *lock(&w),
+            &Frame::Push {
+                ctx: external,
+                actions,
+            },
+        )
     {
         log!("推送 LLM 結果失敗：{e}");
     }
@@ -366,10 +385,8 @@ fn history_worker(shared: &Shared, mut rec: Recorder, lexicons: Lexicons, rx: Re
                 since_refresh += 1;
                 if since_refresh >= REFRESH_EVERY {
                     since_refresh = 0;
-                    match lexicons.boosted(Some(&rec)) {
-                        Ok(lex) => lock(&shared.engine).set_lexicon(Arc::new(lex)),
-                        Err(e) => log!("重建詞庫失敗，沿用舊詞庫：{e}"),
-                    }
+                    let lex = lexicons.boosted(Some(&rec));
+                    lock(&shared.engine).set_lexicon(Arc::new(lex));
                 }
             }
             Ok(false) => {}
@@ -392,8 +409,12 @@ fn run(args: Args) -> io::Result<()> {
     )?)
     .map_err(|e| invalid("英文字表", e))?;
     let english = Arc::new(english);
-    let source = load_text(args.lexicon.as_deref(), "lexicon.tsv", SAMPLE_LEX)?;
-    let base = MemLexicon::from_tsv(&source).map_err(|e| invalid("中文詞庫", e))?;
+    let base = MemLexicon::from_tsv(&load_text(
+        args.lexicon.as_deref(),
+        "lexicon.tsv",
+        SAMPLE_LEX,
+    )?)
+    .map_err(|e| invalid("中文詞庫", e))?;
 
     let model = load_model(&args);
     let cfg = EngineConfig {
@@ -401,15 +422,12 @@ fn run(args: Args) -> io::Result<()> {
         ..EngineConfig::default()
     };
     let lexicons = Lexicons {
-        source,
         base,
         english: Arc::clone(&english),
         cfg: cfg.clone(),
     };
     let recorder = open_history(&args);
-    let lex = lexicons
-        .boosted(recorder.as_ref())
-        .map_err(|e| invalid("中文詞庫", e))?;
+    let lex = lexicons.boosted(recorder.as_ref());
     log!("詞庫 {} 筆，語言模型：{}", lex.len(), model.name());
 
     let engine = Engine::new(Box::new(Dachen), Arc::new(lex), english, cfg);
@@ -423,7 +441,8 @@ fn run(args: Args) -> io::Result<()> {
     };
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
-        writers: Mutex::new(HashMap::new()),
+        routes: Mutex::new(HashMap::new()),
+        next_ctx: AtomicU64::new(1),
         predictor: worker.handle(),
         history: history_tx,
     });
@@ -493,7 +512,6 @@ mod tests {
     use ime_core::llm::LlmJob;
     use ime_protocol::{Action, KeyEvent, NamedKey, Response};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
     fn args(v: &[&str]) -> Result<Option<Args>, String> {
         parse_args(v.iter().map(|s| s.to_string()))
@@ -501,7 +519,6 @@ mod tests {
 
     fn lexicons() -> Lexicons {
         Lexicons {
-            source: SAMPLE_LEX.into(),
             base: MemLexicon::from_tsv(SAMPLE_LEX).unwrap(),
             english: Arc::new(EnglishLexicon::from_list(SAMPLE_EN).unwrap()),
             cfg: EngineConfig::default(),
@@ -576,15 +593,18 @@ mod tests {
 
     #[test]
     fn boost_is_skipped_without_history() {
-        let lex = lexicons().boosted(None).unwrap();
+        let lex = lexicons().boosted(None);
         assert!(!lex.is_empty());
     }
 
     #[test]
     fn refuses_to_steal_a_live_endpoint() {
         let dir = std::env::temp_dir().join(format!("senti-daemon-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ep = dir.join("d.sock").to_string_lossy().into_owned();
+        let ep = dir
+            .join("run")
+            .join("d.sock")
+            .to_string_lossy()
+            .into_owned();
         let _live = bind(&ep).unwrap();
         assert_eq!(bind(&ep).unwrap_err().kind(), io::ErrorKind::AddrInUse);
         std::fs::remove_dir_all(&dir).ok();
@@ -607,7 +627,8 @@ mod tests {
         ));
         let shared = Arc::new(Shared {
             engine: Mutex::new(engine),
-            writers: Mutex::new(HashMap::new()),
+            routes: Mutex::new(HashMap::new()),
+            next_ctx: AtomicU64::new(1),
             predictor: worker.handle(),
             history: None,
         });
@@ -644,7 +665,7 @@ mod tests {
                 caps: 0,
             },
         );
-        assert!(lock(&shared.writers).contains_key(&7));
+        assert_eq!(lock(&shared.routes).len(), 1);
         for (i, c) in "su3cl3".chars().enumerate() {
             let r = request(
                 &mut client,
@@ -669,6 +690,85 @@ mod tests {
         drop(client);
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        assert!(lock(&shared.writers).is_empty());
+        assert!(lock(&shared.routes).is_empty());
+    }
+
+    fn spawn_client(shared: &Arc<Shared>) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let s = Arc::clone(shared);
+        (client, thread::spawn(move || serve(&s, server)))
+    }
+
+    fn type_keys(stream: &mut UnixStream, ctx: CtxId, keys: &str) -> Response {
+        let mut last = Response::default();
+        for (i, c) in keys.chars().enumerate() {
+            last = request(
+                stream,
+                i as u32,
+                ShellMsg::Key {
+                    ctx,
+                    key: KeyEvent::char(c),
+                },
+            );
+        }
+        last
+    }
+
+    fn preedit(r: &Response) -> String {
+        r.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Preedit { segments, .. } => {
+                    Some(segments.iter().map(|s| s.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn same_ctx_from_two_connections_stays_separate() {
+        let (shared, _worker) = shared();
+        let (mut a, _ha) = spawn_client(&shared);
+        let (mut b, _hb) = spawn_client(&shared);
+        assert_eq!(preedit(&type_keys(&mut a, 1, "su3")), "你");
+        assert_eq!(preedit(&type_keys(&mut b, 1, "e03")), "感");
+        assert_eq!(preedit(&type_keys(&mut a, 1, "cl3")), "你好");
+        let externals: Vec<CtxId> = lock(&shared.routes).values().map(|r| r.external).collect();
+        assert_eq!(externals, [1, 1]);
+    }
+
+    #[test]
+    fn disconnect_drops_engine_state_of_that_connection() {
+        let (shared, _worker) = shared();
+        let (mut a, ha) = spawn_client(&shared);
+        let (mut b, _hb) = spawn_client(&shared);
+        type_keys(&mut a, 1, "su3");
+        type_keys(&mut b, 1, "e03");
+        let ids: Vec<CtxId> = lock(&shared.routes).keys().copied().collect();
+        drop(a);
+        ha.join().unwrap().ok();
+        let left: Vec<String> = ids
+            .iter()
+            .map(|&c| lock(&shared.engine).composition(c))
+            .collect();
+        assert!(left.contains(&"感".to_string()));
+        assert!(left.contains(&String::new()));
+        assert_eq!(lock(&shared.routes).len(), 1);
+    }
+
+    #[test]
+    fn stalled_client_cannot_block_writes_forever() {
+        let (shared, _worker) = shared();
+        let (client, server) = UnixStream::pair().unwrap();
+        let probe = server.try_clone().unwrap();
+        let s = Arc::clone(&shared);
+        let h = thread::spawn(move || serve(&s, server));
+        drop(client);
+        h.join().unwrap().ok();
+        assert_eq!(probe.write_timeout().unwrap(), Some(WRITE_TIMEOUT));
     }
 }
