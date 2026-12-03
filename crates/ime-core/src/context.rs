@@ -14,8 +14,11 @@ impl ContextBuffer {
     }
 
     pub fn push_committed(&mut self, s: &str) {
-        self.committed.push_str(&s[tail_start(s, self.max_chars)..]);
-        keep_tail(&mut self.committed, self.max_chars);
+        let added = &s[tail_start(s, self.max_chars)..];
+        for buf in std::iter::once(&mut self.committed).chain(self.surrounding.as_mut()) {
+            buf.push_str(added);
+            keep_tail(buf, self.max_chars);
+        }
     }
 
     pub fn set_surrounding(&mut self, text: &str, cursor_chars: usize) {
@@ -42,10 +45,7 @@ fn tail_start(s: &str, max: usize) -> usize {
     if max == 0 {
         return s.len();
     }
-    s.char_indices()
-        .rev()
-        .nth(max - 1)
-        .map_or(0, |(i, _)| i)
+    s.char_indices().rev().nth(max - 1).map_or(0, |(i, _)| i)
 }
 
 fn keep_tail(s: &mut String, max: usize) {
@@ -153,5 +153,17 @@ mod tests {
         assert_eq!(c.text(), "乙");
         c.clear();
         assert_eq!(c.text(), "");
+    }
+
+    #[test]
+    fn commit_after_surrounding_is_visible_until_the_next_update() {
+        let mut c = ContextBuffer::new(5);
+        c.set_surrounding("前文", 2);
+        c.push_committed("你好");
+        assert_eq!(c.text(), "前文你好");
+        c.push_committed("世界");
+        assert_eq!(c.text(), "文你好世界");
+        c.set_surrounding("新的", 2);
+        assert_eq!(c.text(), "新的");
     }
 }

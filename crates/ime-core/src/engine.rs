@@ -20,6 +20,7 @@ pub struct EngineConfig {
     pub enable_llm: bool,
     pub max_llm_candidates: usize,
     pub page_size: usize,
+    pub max_contexts: usize,
     pub decode: DecodeConfig,
 }
 
@@ -32,6 +33,7 @@ impl Default for EngineConfig {
             enable_llm: true,
             max_llm_candidates: 5,
             page_size: 9,
+            max_contexts: 256,
             decode: DecodeConfig {
                 segment_penalty: 1.0,
                 ..DecodeConfig::default()
@@ -115,6 +117,7 @@ struct CtxState {
     last_auto: Option<AutoEdit>,
     job_alts: Vec<Option<Vec<WordEdit>>>,
     decoder: Decoder,
+    last_used: u64,
 }
 
 impl CtxState {
@@ -369,6 +372,7 @@ pub struct Engine {
     cfg: EngineConfig,
     ctxs: HashMap<CtxId, CtxState>,
     effects: Vec<Effect>,
+    tick: u64,
 }
 
 fn pass() -> Response {
@@ -406,6 +410,7 @@ impl Engine {
             cfg,
             ctxs: HashMap::new(),
             effects: vec![],
+            tick: 0,
         }
     }
 
@@ -425,16 +430,32 @@ impl Engine {
     }
 
     fn state_mut(&mut self, ctx: CtxId) -> &mut CtxState {
+        if !self.ctxs.contains_key(&ctx) && self.ctxs.len() >= self.cfg.max_contexts.max(1) {
+            let oldest = self
+                .ctxs
+                .iter()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&c, _)| c);
+            if let Some(c) = oldest {
+                self.ctxs.remove(&c);
+            }
+        }
         let cc = self.cfg.context_chars;
         let dc = &self.cfg.decode;
+        let tick = self.tick;
         self.ctxs.entry(ctx).or_insert_with(|| CtxState {
             context: ContextBuffer::new(cc),
             decoder: Decoder::new(dc.clone()),
+            last_used: tick,
             ..Default::default()
         })
     }
 
     pub fn handle(&mut self, msg: ShellMsg) -> Response {
+        self.tick += 1;
+        if let Some(s) = self.ctxs.get_mut(&msg.ctx()) {
+            s.last_used = self.tick;
+        }
         match msg {
             ShellMsg::FocusIn { ctx, program, caps } => {
                 let s = self.state_mut(ctx);
@@ -1510,5 +1531,29 @@ mod tests {
         named(&mut e, NamedKey::Tab);
         assert_ne!(e.composition(CTX), before);
         assert!(e.composition(CTX).starts_with("su3"));
+    }
+
+    #[test]
+    fn least_recently_used_context_is_evicted_at_the_limit() {
+        let mut e = engine_with(
+            LEX,
+            EngineConfig {
+                max_contexts: 2,
+                ..EngineConfig::default()
+            },
+        );
+        let key = |e: &mut Engine, ctx, c| {
+            e.handle(ShellMsg::Key {
+                ctx,
+                key: KeyEvent::char(c),
+            })
+        };
+        key(&mut e, 2, 's');
+        key(&mut e, CTX, 's');
+        key(&mut e, 3, 's');
+        assert_eq!(e.ctxs.len(), 2);
+        assert_eq!(e.composition(CTX), "s");
+        assert_eq!(e.composition(3), "s");
+        assert_eq!(e.composition(2), "");
     }
 }

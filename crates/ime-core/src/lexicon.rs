@@ -1,6 +1,7 @@
 use crate::syllable::{Syllable, Tone};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 const PENDING_PENALTY: f32 = 0.3;
 const FREQ_ERR: &str = "頻率必須是大於 0 的有限數字";
@@ -54,7 +55,13 @@ fn parse_row(line_no: usize, line: &str) -> Result<(&str, Vec<Syllable>, f64), L
     let syls = zhuyin
         .split_whitespace()
         .map(|s| {
-            Syllable::parse(s).map(|y| if y.is_pending() { y.with_tone(Tone::T1) } else { y })
+            Syllable::parse(s).map(|y| {
+                if y.is_pending() {
+                    y.with_tone(Tone::T1)
+                } else {
+                    y
+                }
+            })
         })
         .collect::<Option<Vec<_>>>()
         .filter(|v| !v.is_empty())
@@ -78,10 +85,10 @@ pub trait Lexicon: Send + Sync {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MemLexicon {
-    map: HashMap<Box<[Syllable]>, Vec<Entry>>,
-    prefixes: HashSet<Box<[Syllable]>>,
+    map: Arc<HashMap<Box<[Syllable]>, Vec<Entry>>>,
+    prefixes: Arc<HashSet<Box<[Syllable]>>>,
     max_len: usize,
     boost: HashMap<String, f32>,
 }
@@ -116,8 +123,8 @@ impl MemLexicon {
             v.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.text.cmp(&b.text)));
         }
         MemLexicon {
-            map,
-            prefixes,
+            map: Arc::new(map),
+            prefixes: Arc::new(prefixes),
             max_len,
             boost: HashMap::new(),
         }
@@ -133,6 +140,13 @@ impl MemLexicon {
 
     pub fn set_boost(&mut self, boost: HashMap<String, f32>) {
         self.boost = boost;
+    }
+
+    pub fn with_boost(&self, boost: HashMap<String, f32>) -> Self {
+        MemLexicon {
+            boost,
+            ..self.clone()
+        }
     }
 
     fn accumulate<'a>(&'a self, syls: &[Syllable], penalty: f32, best: &mut HashMap<&'a str, f32>) {
@@ -413,5 +427,14 @@ mod tests {
         assert!(lex.contains("tokio"));
         lex.add("   ");
         assert_eq!(lex.words.len(), 2);
+    }
+
+    #[test]
+    fn with_boost_shares_entries_and_leaves_the_original_unchanged() {
+        let base = MemLexicon::from_tsv("甲\tㄐㄧㄚˇ\t2\n乙\tㄐㄧㄚˇ\t1\n").unwrap();
+        let boosted = base.with_boost(HashMap::from([("乙".to_string(), 5.0)]));
+        assert!(Arc::ptr_eq(&base.map, &boosted.map));
+        assert_eq!(texts(&base.lookup(&syls("ㄐㄧㄚˇ"))), vec!["甲", "乙"]);
+        assert_eq!(texts(&boosted.lookup(&syls("ㄐㄧㄚˇ"))), vec!["乙", "甲"]);
     }
 }
