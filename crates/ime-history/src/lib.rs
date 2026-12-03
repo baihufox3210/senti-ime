@@ -26,6 +26,7 @@ const FILE_ID_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const PAD_BLOCK: usize = 64;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_FILE_BYTES: u64 = 4 * 1024;
 const LEGACY_TABS: usize = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -394,18 +395,17 @@ fn lock(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-fn read_lines(path: &Path) -> io::Result<Vec<String>> {
+fn read_lines(path: &Path, limit: u64) -> io::Result<Vec<String>> {
     let mut f = match private_options().read(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    Read::take(&mut f, MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    Read::take(&mut f, limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(invalid(format!(
-            "紀錄檔超過 {} MiB：{}",
-            MAX_FILE_BYTES >> 20,
+            "紀錄檔超過 {limit} bytes：{}",
             path.display()
         )));
     }
@@ -598,6 +598,7 @@ pub struct FileStore {
     cipher: FileCipher,
     next_seq: u64,
     known_len: u64,
+    limit: u64,
 }
 
 impl FileStore {
@@ -609,7 +610,7 @@ impl FileStore {
         let _lock = lock(&path)?;
         restrict(&private_options().create(true).append(true).open(&path)?)?;
 
-        let lines = read_lines(&path)?;
+        let lines = read_lines(&path, MAX_FILE_BYTES)?;
         let legacy = match lines.first() {
             None => Some(Vec::new()),
             Some(first) if first.starts_with(HEADER_TAG) => None,
@@ -634,6 +635,7 @@ impl FileStore {
                 master,
                 next_seq: 0,
                 known_len: 0,
+                limit: MAX_FILE_BYTES,
             };
             store.rewrite(events)?;
             return Ok(store);
@@ -647,11 +649,27 @@ impl FileStore {
             cipher: scan.cipher,
             next_seq: scan.next_seq,
             known_len,
+            limit: MAX_FILE_BYTES,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn set_size_limit(&mut self, bytes: u64) {
+        self.limit = bytes.clamp(MIN_FILE_BYTES, MAX_FILE_BYTES);
+    }
+
+    fn compact(&mut self) -> io::Result<()> {
+        let Some(scan) = self.scan()? else {
+            return Ok(());
+        };
+        let records = scan.events.len().max(1) as u64;
+        let per_record = (self.known_len / records).max(1);
+        let keep = usize::try_from(self.limit / 2 / per_record).unwrap_or(usize::MAX);
+        let skip = scan.events.len().saturating_sub(keep);
+        self.rewrite(scan.events.into_iter().skip(skip).collect())
     }
 
     fn rewrite(&mut self, events: Vec<(u64, HistoryEvent)>) -> io::Result<()> {
@@ -668,7 +686,11 @@ impl FileStore {
     }
 
     fn scan(&self) -> io::Result<Option<Scan>> {
-        scan(&self.master, &self.path, &read_lines(&self.path)?)
+        scan(
+            &self.master,
+            &self.path,
+            &read_lines(&self.path, self.limit)?,
+        )
     }
 }
 
@@ -701,6 +723,9 @@ impl HistoryStore for FileStore {
         f.sync_data()?;
         self.next_seq += 1;
         self.known_len = f.metadata()?.len();
+        if self.known_len > self.limit / 4 * 3 {
+            self.compact()?;
+        }
         Ok(())
     }
 
@@ -1162,5 +1187,32 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.file()).unwrap();
         assert!(FileStore::open(dir.file(), &KEY).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn growing_history_is_compacted_and_keeps_the_newest_records() {
+        let dir = TempDir::new();
+        let mut store = open(&dir);
+        store.set_size_limit(MIN_FILE_BYTES);
+        for i in 0..200 {
+            store.append(&chosen("kate", &format!("詞{i}"))).unwrap();
+            assert!(fs::metadata(dir.file()).unwrap().len() <= MIN_FILE_BYTES);
+        }
+        let words = kinds(&store);
+        assert!(words.len() < 200);
+        assert_eq!(words.last(), Some(&chosen("kate", "詞199")));
+        assert!(!words.contains(&chosen("kate", "詞0")));
+        assert!(store.verify().unwrap().is_intact());
+        assert_eq!(kinds(&open(&dir)), words);
+    }
+
+    #[test]
+    fn size_limit_is_clamped() {
+        let dir = TempDir::new();
+        let mut store = open(&dir);
+        store.set_size_limit(1);
+        assert_eq!(store.limit, MIN_FILE_BYTES);
+        store.set_size_limit(u64::MAX);
+        assert_eq!(store.limit, MAX_FILE_BYTES);
     }
 }
