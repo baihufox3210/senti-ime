@@ -12,6 +12,7 @@ extern "C" {
 #define IME_CAP_SENSITIVE (1u << 1)
 #define IME_CAP_PREEDIT (1u << 2)
 #define IME_CAP_SURROUNDING_TEXT (1u << 3)
+#define IME_CAP_TERMINAL (1u << 4)
 
 #define IME_MOD_SHIFT (1u << 0)
 #define IME_MOD_CTRL (1u << 1)

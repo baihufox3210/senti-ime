@@ -52,6 +52,7 @@ uint32_t capsOf(fcitx::InputContext *ic) {
     if (f.test(fcitx::CapabilityFlag::Sensitive)) c |= IME_CAP_SENSITIVE;
     if (f.test(fcitx::CapabilityFlag::Preedit)) c |= IME_CAP_PREEDIT;
     if (f.test(fcitx::CapabilityFlag::SurroundingText)) c |= IME_CAP_SURROUNDING_TEXT;
+    if (f.test(fcitx::CapabilityFlag::Terminal)) c |= IME_CAP_TERMINAL;
     return c;
 }
 
@@ -61,7 +62,8 @@ bool isPassword(fcitx::InputContext *ic) {
 
 bool isPrivate(fcitx::InputContext *ic) {
     auto f = ic->capabilityFlags();
-    return f.test(fcitx::CapabilityFlag::Password) || f.test(fcitx::CapabilityFlag::Sensitive);
+    return f.test(fcitx::CapabilityFlag::Password) || f.test(fcitx::CapabilityFlag::Sensitive)
+           || f.test(fcitx::CapabilityFlag::Terminal);
 }
 
 uint32_t charsToBytes(const std::string &s, unsigned chars) {
