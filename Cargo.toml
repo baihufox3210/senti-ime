@@ -20,7 +20,13 @@ ime-core = { path = "crates/ime-core" }
 ime-predictor = { path = "crates/ime-predictor" }
 ime-history = { path = "crates/ime-history" }
 ime-platform = { path = "crates/ime-platform" }
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
+hkdf = "0.12"
+libc = "0.2"
+sha2 = "0.10"
+zeroize = "1"
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [profile.release]

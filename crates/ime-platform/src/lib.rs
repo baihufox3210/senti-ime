@@ -1,5 +1,6 @@
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 pub const APP: &str = "senti-ime";
 
@@ -101,7 +102,27 @@ pub mod transport {
 
 pub const KEY_LEN: usize = 32;
 
-pub type Key = [u8; KEY_LEN];
+pub type Key = Zeroizing<[u8; KEY_LEN]>;
+
+pub fn harden_process() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 pub trait KeyStore: Send + Sync {
     fn get_or_create(&self, name: &str) -> io::Result<Key>;
@@ -124,18 +145,35 @@ fn check_name(name: &str) -> io::Result<()> {
 }
 
 fn new_key() -> io::Result<Key> {
-    let mut k = [0u8; KEY_LEN];
-    getrandom::fill(&mut k).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut k = Zeroizing::new([0u8; KEY_LEN]);
+    getrandom::fill(k.as_mut()).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(k)
 }
 
-fn to_key(bytes: Vec<u8>, origin: &str) -> io::Result<Key> {
-    bytes.try_into().map_err(|b: Vec<u8>| {
-        io::Error::new(
+fn to_key(bytes: Zeroizing<Vec<u8>>, origin: &str) -> io::Result<Key> {
+    if bytes.len() != KEY_LEN {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{origin} 的金鑰長度為 {} bytes，應為 {KEY_LEN}", b.len()),
-        )
-    })
+            format!(
+                "{origin} 的金鑰長度為 {} bytes，應為 {KEY_LEN}",
+                bytes.len()
+            ),
+        ));
+    }
+    let mut k = Zeroizing::new([0u8; KEY_LEN]);
+    k.copy_from_slice(&bytes);
+    Ok(k)
+}
+
+fn secret_options() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts
 }
 
 pub struct SystemKeyStore {
@@ -166,12 +204,15 @@ impl KeyStore for SystemKeyStore {
         let origin = format!("系統金鑰庫 {}/{name}", self.service);
         let entry = keyring::Entry::new(&self.service, name).map_err(io::Error::other)?;
         match entry.get_secret() {
-            Ok(bytes) => return to_key(bytes, &origin),
+            Ok(bytes) => return to_key(Zeroizing::new(bytes), &origin),
             Err(keyring::Error::NoEntry) => {}
             Err(e) => return Err(io::Error::other(e)),
         }
-        entry.set_secret(&new_key()?).map_err(io::Error::other)?;
-        to_key(entry.get_secret().map_err(io::Error::other)?, &origin)
+        entry.set_secret(&*new_key()?).map_err(io::Error::other)?;
+        to_key(
+            Zeroizing::new(entry.get_secret().map_err(io::Error::other)?),
+            &origin,
+        )
     }
 }
 
@@ -197,19 +238,25 @@ impl FileKeyStore {
         std::fs::create_dir_all(&self.dir)
     }
 
-    fn read(&self, path: &std::path::Path) -> io::Result<Option<Key>> {
-        match std::fs::read(path) {
-            Ok(bytes) => to_key(bytes, &path.display().to_string()).map(Some),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    fn read(&self, path: &Path) -> io::Result<Option<Key>> {
+        let mut f = match secret_options().read(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_LEN + 1));
+        Read::take(&mut f, KEY_LEN as u64 + 1).read_to_end(&mut bytes)?;
+        to_key(bytes, &path.display().to_string()).map(Some)
     }
 }
 
 impl KeyStore for FileKeyStore {
     fn get_or_create(&self, name: &str) -> io::Result<Key> {
-        use std::io::Write;
-
         check_name(name)?;
         let path = self.dir.join(format!("{name}.key"));
         if let Some(k) = self.read(&path)? {
@@ -222,17 +269,10 @@ impl KeyStore for FileKeyStore {
         let tmp = self
             .dir
             .join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
         let key = new_key()?;
         {
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&key)?;
+            let mut f = secret_options().write(true).create_new(true).open(&tmp)?;
+            f.write_all(&*key)?;
             f.sync_all()?;
         }
         let linked = std::fs::hard_link(&tmp, &path);
@@ -278,7 +318,7 @@ mod tests {
         let a = store.get_or_create("history").unwrap();
         let b = store.get_or_create("history").unwrap();
         assert_eq!(a, b);
-        assert_ne!(a, [0u8; KEY_LEN]);
+        assert_ne!(*a, [0u8; KEY_LEN]);
         assert_ne!(a, store.get_or_create("other").unwrap());
     }
 
@@ -345,5 +385,43 @@ mod tests {
             .unwrap()
             .delete_credential()
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loose_key_file_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let store = FileKeyStore::new(&dir.0);
+        let key = store.get_or_create("history").unwrap();
+        let path = dir.0.join("history.key");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(store.get_or_create("history").unwrap(), key);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_key_file_is_refused() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let target = dir.0.join("elsewhere");
+        std::fs::write(&target, [1u8; KEY_LEN]).unwrap();
+        std::os::unix::fs::symlink(&target, dir.0.join("history.key")).unwrap();
+        assert!(FileKeyStore::new(&dir.0).get_or_create("history").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn harden_process_disables_core_dumps() {
+        harden_process().unwrap();
+        let mut lim = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) }, 0);
+        assert_eq!(lim.rlim_cur, 0);
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
     }
 }
