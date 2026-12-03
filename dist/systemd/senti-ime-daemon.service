@@ -13,10 +13,18 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%h/.local/share/senti-ime %h/.config/senti-ime %t
-PrivateTmp=yes
 MemoryDenyWriteExecute=yes
 LockPersonality=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+CapabilityBoundingSet=
+UMask=0077
 
 [Install]
 WantedBy=graphical-session.target
