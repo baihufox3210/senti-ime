@@ -10,7 +10,7 @@ pub mod llama;
 
 pub trait LanguageModel: Send {
     fn score(&mut self, context: &str, candidates: &[String]) -> Option<Vec<f32>>;
-    fn predict(&mut self, text: &str, max_chars: usize) -> Option<String>;
+    fn predict(&mut self, text: &str, max_chars: usize, min_prob: f32) -> Option<String>;
     fn name(&self) -> &str;
 }
 
@@ -21,7 +21,7 @@ impl LanguageModel for NullModel {
         None
     }
 
-    fn predict(&mut self, _: &str, _: usize) -> Option<String> {
+    fn predict(&mut self, _: &str, _: usize, _: f32) -> Option<String> {
         None
     }
 
@@ -34,6 +34,7 @@ impl LanguageModel for NullModel {
 pub struct PredictorConfig {
     pub switch_margin: f32,
     pub ghost_max_chars: usize,
+    pub ghost_min_prob: f32,
     pub max_context_chars: usize,
 }
 
@@ -42,6 +43,7 @@ impl Default for PredictorConfig {
         PredictorConfig {
             switch_margin: 2.0,
             ghost_max_chars: 8,
+            ghost_min_prob: 0.3,
             max_context_chars: 200,
         }
     }
@@ -113,11 +115,18 @@ impl Predictor {
         let context = tail(&job.context, self.cfg.max_context_chars);
         let best = self.pick(context, &job.candidates);
         let ghost = if job.want_prediction && self.cfg.ghost_max_chars > 0 {
-            job.candidates.get(best.unwrap_or(0)).and_then(|shown| {
-                let text = format!("{context}{shown}");
-                let raw = self.model.predict(&text, self.cfg.ghost_max_chars)?;
-                trim_prediction(&raw, self.cfg.ghost_max_chars)
-            })
+            job.candidates
+                .get(best.unwrap_or(0))
+                .and_then(|shown| {
+                    let text = format!("{context}{shown}");
+                    let raw = self.model.predict(
+                        &text,
+                        self.cfg.ghost_max_chars,
+                        self.cfg.ghost_min_prob,
+                    )?;
+                    trim_prediction(&raw, self.cfg.ghost_max_chars)
+                })
+                .filter(|g| g.chars().any(char::is_alphanumeric))
         } else {
             None
         };
@@ -280,7 +289,7 @@ impl LanguageModel for FakeModel {
         )
     }
 
-    fn predict(&mut self, _: &str, _: usize) -> Option<String> {
+    fn predict(&mut self, _: &str, _: usize, _: f32) -> Option<String> {
         self.ghost.clone()
     }
 
@@ -326,7 +335,7 @@ mod tests {
             self.scores.clone()
         }
 
-        fn predict(&mut self, text: &str, _: usize) -> Option<String> {
+        fn predict(&mut self, text: &str, _: usize, _: f32) -> Option<String> {
             self.seen.lock().unwrap().push(format!("predict:{text}"));
             self.ghost.clone()
         }
@@ -441,6 +450,44 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_only_ghost_is_dropped() {
+        let mut j = job(&["你好"]);
+        j.want_prediction = true;
+        assert_eq!(fake(&[], Some("，")).run(&j).ghost, None);
+        assert_eq!(
+            fake(&[], Some("，我是")).run(&j).ghost.as_deref(),
+            Some("，我是")
+        );
+    }
+
+    #[test]
+    fn ghost_threshold_is_passed_to_the_model() {
+        struct Probe(Arc<Mutex<Option<f32>>>);
+        impl LanguageModel for Probe {
+            fn score(&mut self, _: &str, _: &[String]) -> Option<Vec<f32>> {
+                None
+            }
+            fn predict(&mut self, _: &str, _: usize, min_prob: f32) -> Option<String> {
+                *self.0.lock().unwrap() = Some(min_prob);
+                None
+            }
+            fn name(&self) -> &str {
+                "probe"
+            }
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let cfg = PredictorConfig {
+            ghost_min_prob: 0.42,
+            ..PredictorConfig::default()
+        };
+        let mut p = Predictor::new(Box::new(Probe(Arc::clone(&seen))), cfg);
+        let mut j = job(&["你好"]);
+        j.want_prediction = true;
+        p.run(&j);
+        assert_eq!(*seen.lock().unwrap(), Some(0.42));
+    }
+
+    #[test]
     fn empty_job_does_not_panic() {
         let (mut p, _) = scripted(None, Some("x"));
         let mut j = job(&[]);
@@ -499,7 +546,7 @@ mod tests {
             Some(vec![0.0; c.len()])
         }
 
-        fn predict(&mut self, _: &str, _: usize) -> Option<String> {
+        fn predict(&mut self, _: &str, _: usize, _: f32) -> Option<String> {
             None
         }
 

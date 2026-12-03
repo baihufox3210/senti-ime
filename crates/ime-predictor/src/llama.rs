@@ -284,7 +284,7 @@ impl LanguageModel for LlamaModel {
         Some(scores)
     }
 
-    fn predict(&mut self, text: &str, max_chars: usize) -> Option<String> {
+    fn predict(&mut self, text: &str, max_chars: usize, min_prob: f32) -> Option<String> {
         if max_chars == 0 {
             return None;
         }
@@ -308,6 +308,8 @@ impl LanguageModel for LlamaModel {
                 self.ctx.get_logits_ith(i32::try_from(last).ok()?).to_vec()
             };
 
+        let floor = min_prob.ln();
+        let mut confidence = 0.0f32;
         let mut bytes = Vec::new();
         let mut out = String::new();
         for pos in (tokens.len()..).take(max_chars * TOKENS_PER_CHAR) {
@@ -316,6 +318,10 @@ impl LanguageModel for LlamaModel {
             };
             let vocab = self.model.vocab();
             if vocab.is_eog(tok) || vocab.is_control(tok) {
+                break;
+            }
+            confidence += log_prob(&logits, tok).unwrap_or(f32::NEG_INFINITY);
+            if confidence < floor {
                 break;
             }
             bytes.extend(vocab.token_to_piece(tok, false, None));
@@ -431,7 +437,7 @@ mod tests {
         let mut m = real_model();
         m.score("完全不同的前文", &cands).unwrap();
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
-        m.predict(&format!("{ctx}今天天氣很好"), 6);
+        m.predict(&format!("{ctx}今天天氣很好"), 6, 0.0);
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
         m.score(&format!("{ctx}今天"), &cands).unwrap();
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
@@ -441,9 +447,20 @@ mod tests {
     #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
     fn real_model_predicts_short_continuations() {
         let mut m = real_model();
-        let g = m.predict("今天天氣很好，我們一起去", 6);
+        let g = m.predict("今天天氣很好，我們一起去", 6, 0.0);
         assert!(g.as_ref().is_some_and(|g| g.chars().count() <= 6), "{g:?}");
         println!("ghost = {g:?}");
+    }
+
+    #[test]
+    #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
+    fn real_model_drops_low_confidence_predictions() {
+        let mut m = real_model();
+        let loose = m.predict("這個", 8, 0.0);
+        assert!(loose.is_some());
+        assert_eq!(m.predict("這個", 8, 0.3), None);
+        let strict = m.predict("新年快", 8, 0.3);
+        assert!(strict.is_some(), "{strict:?}");
     }
 
     #[test]
@@ -465,7 +482,7 @@ mod tests {
         m.score(ctx, &cands).unwrap();
         let warm = t.elapsed();
         let t = Instant::now();
-        let g = m.predict(&format!("{ctx}請大家準時參加"), 8);
+        let g = m.predict(&format!("{ctx}請大家準時參加"), 8, 0.0);
         let pred = t.elapsed();
         println!("score 冷 {cold:?}，熱 {warm:?}；predict {pred:?} → {g:?}");
     }
