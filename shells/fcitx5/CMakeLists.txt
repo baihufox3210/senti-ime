@@ -40,3 +40,4 @@ install(FILES conf/senti-ime-addon.conf RENAME senti-ime.conf
         DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/addon")
 install(FILES conf/senti-ime.conf
         DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod")
+install(DIRECTORY icons/hicolor DESTINATION "${CMAKE_INSTALL_DATADIR}/icons")

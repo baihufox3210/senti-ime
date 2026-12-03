@@ -1,3 +1,5 @@
+<img src="shells/fcitx5/icons/hicolor/scalable/apps/senti-ime.svg" alt="senti-ime" width="96">
+
 # senti-ime
 
 在 fcitx5 上執行的中英混打注音輸入法（大千鍵盤）。不用切換輸入法，中文和英文可以直接混著打，選字由本機的小型語言模型輔助，**所有資料都留在自己的電腦上，不連網路**。
