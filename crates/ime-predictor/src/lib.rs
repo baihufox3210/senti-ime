@@ -1,2 +1,538 @@
+use ime_core::llm::{LlmJob, LlmResult};
+use ime_protocol::CtxId;
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+
 #[cfg(feature = "llama")]
 pub mod llama;
+
+pub trait LanguageModel: Send {
+    fn score(&mut self, context: &str, candidates: &[String]) -> Option<Vec<f32>>;
+    fn predict(&mut self, text: &str, max_chars: usize) -> Option<String>;
+    fn name(&self) -> &str;
+}
+
+pub struct NullModel;
+
+impl LanguageModel for NullModel {
+    fn score(&mut self, _: &str, _: &[String]) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn predict(&mut self, _: &str, _: usize) -> Option<String> {
+        None
+    }
+
+    fn name(&self) -> &str {
+        "null"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PredictorConfig {
+    pub switch_margin: f32,
+    pub ghost_max_chars: usize,
+    pub max_context_chars: usize,
+}
+
+impl Default for PredictorConfig {
+    fn default() -> Self {
+        PredictorConfig {
+            switch_margin: 2.0,
+            ghost_max_chars: 8,
+            max_context_chars: 200,
+        }
+    }
+}
+
+const STOP_AFTER: &[char] = &['。', '！', '？', '!', '?', '…'];
+const STOP_BEFORE: &[char] = &['\n', '\r', '，', '、', '；', '：', ',', ';', ':'];
+
+pub fn trim_prediction(raw: &str, max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    for (i, c) in raw.chars().enumerate() {
+        if i >= max_chars || (c.is_control() && c != '\n' && c != '\r') {
+            break;
+        }
+        if STOP_BEFORE.contains(&c) && (i > 0 || c == '\n' || c == '\r') {
+            break;
+        }
+        out.push(c);
+        if STOP_AFTER.contains(&c) {
+            break;
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+fn tail(text: &str, max_chars: usize) -> &str {
+    let skip = text.chars().count().saturating_sub(max_chars);
+    text.char_indices()
+        .nth(skip)
+        .map_or(if skip == 0 { text } else { "" }, |(i, _)| &text[i..])
+}
+
+pub struct Predictor {
+    model: Box<dyn LanguageModel>,
+    cfg: PredictorConfig,
+}
+
+impl Predictor {
+    pub fn new(model: Box<dyn LanguageModel>, cfg: PredictorConfig) -> Self {
+        Predictor { model, cfg }
+    }
+
+    pub fn config(&self) -> &PredictorConfig {
+        &self.cfg
+    }
+
+    pub fn model_name(&self) -> &str {
+        self.model.name()
+    }
+
+    fn pick(&mut self, context: &str, candidates: &[String]) -> Option<usize> {
+        if candidates.len() < 2 {
+            return None;
+        }
+        let scores = self.model.score(context, candidates)?;
+        if scores.len() != candidates.len() || !scores[0].is_finite() {
+            return None;
+        }
+        let (best, top) = scores
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, s)| s.is_finite())
+            .max_by(|a, b| a.1.total_cmp(b.1))?;
+        (top - scores[0] >= self.cfg.switch_margin).then_some(best)
+    }
+
+    pub fn run(&mut self, job: &LlmJob) -> LlmResult {
+        let context = tail(&job.context, self.cfg.max_context_chars);
+        let best = self.pick(context, &job.candidates);
+        let ghost = if job.want_prediction && self.cfg.ghost_max_chars > 0 {
+            job.candidates.get(best.unwrap_or(0)).and_then(|shown| {
+                let text = format!("{context}{shown}");
+                let raw = self.model.predict(&text, self.cfg.ghost_max_chars)?;
+                trim_prediction(&raw, self.cfg.ghost_max_chars)
+            })
+        } else {
+            None
+        };
+        LlmResult {
+            best,
+            ghost,
+            ..LlmResult::empty(job)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: HashMap<CtxId, LlmJob>,
+    order: Vec<CtxId>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+pub struct PredictorWorker {
+    shared: Arc<Shared>,
+    results: Receiver<LlmResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PredictorWorker {
+    pub fn spawn(mut predictor: Predictor) -> Self {
+        let shared = Arc::new(Shared::default());
+        let (tx, results): (Sender<LlmResult>, _) = mpsc::channel();
+        let worker = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("ime-predictor".into())
+            .spawn(move || {
+                while let Some(job) = worker.next() {
+                    if tx.send(predictor.run(&job)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("無法建立預測執行緒");
+        PredictorWorker {
+            shared,
+            results,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn submit(&self, job: LlmJob) {
+        let mut q = self.shared.lock();
+        if q.closed {
+            return;
+        }
+        if q.pending.insert(job.ctx, job.clone()).is_none() {
+            q.order.push(job.ctx);
+        }
+        drop(q);
+        self.shared.ready.notify_one();
+    }
+
+    pub fn cancel(&self, ctx: CtxId) {
+        let mut q = self.shared.lock();
+        q.pending.remove(&ctx);
+        q.order.retain(|c| *c != ctx);
+    }
+
+    pub fn results(&self) -> &Receiver<LlmResult> {
+        &self.results
+    }
+
+    pub fn try_results(&self) -> Vec<LlmResult> {
+        self.results.try_iter().collect()
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn next(&self) -> Option<LlmJob> {
+        let mut q = self.lock();
+        loop {
+            if q.closed {
+                return None;
+            }
+            if !q.order.is_empty() {
+                let ctx = q.order.remove(0);
+                if let Some(job) = q.pending.remove(&ctx) {
+                    return Some(job);
+                }
+                continue;
+            }
+            q = self.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for PredictorWorker {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.ready.notify_all();
+        if let Some(h) = self.handle.take() {
+            h.join().ok();
+        }
+    }
+}
+
+pub struct FakeModel {
+    pub prefer: Vec<(String, f32)>,
+    pub ghost: Option<String>,
+}
+
+impl LanguageModel for FakeModel {
+    fn score(&mut self, _: &str, cands: &[String]) -> Option<Vec<f32>> {
+        Some(
+            cands
+                .iter()
+                .map(|c| {
+                    self.prefer
+                        .iter()
+                        .filter(|(w, _)| c.contains(w.as_str()))
+                        .map(|(_, s)| s)
+                        .sum()
+                })
+                .collect(),
+        )
+    }
+
+    fn predict(&mut self, _: &str, _: usize) -> Option<String> {
+        self.ghost.clone()
+    }
+
+    fn name(&self) -> &str {
+        "fake"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn job(c: &[&str]) -> LlmJob {
+        LlmJob {
+            ctx: 1,
+            generation: 3,
+            context: String::new(),
+            candidates: c.iter().map(|s| s.to_string()).collect(),
+            want_prediction: false,
+        }
+    }
+
+    fn fake(prefer: &[(&str, f32)], ghost: Option<&str>) -> Predictor {
+        Predictor::new(
+            Box::new(FakeModel {
+                prefer: prefer.iter().map(|(w, s)| (w.to_string(), *s)).collect(),
+                ghost: ghost.map(String::from),
+            }),
+            PredictorConfig::default(),
+        )
+    }
+
+    struct Scripted {
+        scores: Option<Vec<f32>>,
+        seen: Arc<Mutex<Vec<String>>>,
+        ghost: Option<String>,
+    }
+
+    impl LanguageModel for Scripted {
+        fn score(&mut self, context: &str, _: &[String]) -> Option<Vec<f32>> {
+            self.seen.lock().unwrap().push(format!("score:{context}"));
+            self.scores.clone()
+        }
+
+        fn predict(&mut self, text: &str, _: usize) -> Option<String> {
+            self.seen.lock().unwrap().push(format!("predict:{text}"));
+            self.ghost.clone()
+        }
+
+        fn name(&self) -> &str {
+            "scripted"
+        }
+    }
+
+    fn scripted(
+        scores: Option<Vec<f32>>,
+        ghost: Option<&str>,
+    ) -> (Predictor, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let model = Scripted {
+            scores,
+            seen: Arc::clone(&seen),
+            ghost: ghost.map(String::from),
+        };
+        (
+            Predictor::new(Box::new(model), PredictorConfig::default()),
+            seen,
+        )
+    }
+
+    #[test]
+    fn switches_only_beyond_the_margin() {
+        assert_eq!(
+            fake(&[("敢", 1.0)], None).run(&job(&["感", "敢"])).best,
+            None
+        );
+        assert_eq!(
+            fake(&[("敢", 5.0)], None).run(&job(&["感", "敢"])).best,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn keeps_current_when_it_scores_best() {
+        let (mut p, _) = scripted(Some(vec![9.0, 1.0, 2.0]), None);
+        assert_eq!(p.run(&job(&["a", "b", "c"])).best, None);
+    }
+
+    #[test]
+    fn invalid_scores_change_nothing() {
+        for scores in [
+            Some(vec![0.0]),
+            Some(vec![f32::NAN, 9.0]),
+            Some(vec![0.0, f32::NAN]),
+            Some(vec![0.0, f32::INFINITY]),
+            None,
+        ] {
+            let (mut p, _) = scripted(scores.clone(), None);
+            assert_eq!(p.run(&job(&["a", "b"])).best, None, "{scores:?}");
+        }
+    }
+
+    #[test]
+    fn nan_candidate_is_skipped_but_others_still_compete() {
+        let (mut p, _) = scripted(Some(vec![0.0, f32::NAN, 5.0]), None);
+        assert_eq!(p.run(&job(&["a", "b", "c"])).best, Some(2));
+    }
+
+    #[test]
+    fn single_candidate_is_not_scored() {
+        let (mut p, seen) = scripted(Some(vec![0.0]), None);
+        p.run(&job(&["a"]));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ghost_follows_the_chosen_candidate_and_is_trimmed() {
+        let (mut p, seen) = scripted(Some(vec![0.0, 5.0]), Some("適合出門，帶傘"));
+        let mut j = job(&["很糟", "很好"]);
+        j.context = "今天天氣".into();
+        j.want_prediction = true;
+        let r = p.run(&j);
+        assert_eq!(r.best, Some(1));
+        assert_eq!(r.ghost.as_deref(), Some("適合出門"));
+        assert!(
+            seen.lock()
+                .unwrap()
+                .contains(&"predict:今天天氣很好".to_string())
+        );
+    }
+
+    #[test]
+    fn ghost_is_skipped_unless_requested() {
+        let (mut p, seen) = scripted(None, Some("x"));
+        assert_eq!(p.run(&job(&["a"])).ghost, None);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn blank_ghost_is_dropped() {
+        let (mut p, _) = scripted(None, Some("   "));
+        let mut j = job(&["a"]);
+        j.want_prediction = true;
+        assert_eq!(p.run(&j).ghost, None);
+    }
+
+    #[test]
+    fn context_is_limited_to_recent_characters() {
+        let (mut p, seen) = scripted(Some(vec![0.0, 0.0]), None);
+        let mut j = job(&["a", "b"]);
+        j.context = "舊".repeat(300) + "新";
+        p.run(&j);
+        let call = seen.lock().unwrap()[0].clone();
+        let ctx = call.strip_prefix("score:").unwrap();
+        assert_eq!(ctx.chars().count(), 200);
+        assert!(ctx.ends_with('新'));
+    }
+
+    #[test]
+    fn empty_job_does_not_panic() {
+        let (mut p, _) = scripted(None, Some("x"));
+        let mut j = job(&[]);
+        j.want_prediction = true;
+        let r = p.run(&j);
+        assert_eq!((r.best, r.ghost.as_deref()), (None, None));
+        assert!(r.is_for(&j));
+    }
+
+    #[test]
+    fn null_model_changes_nothing() {
+        let mut p = Predictor::new(Box::new(NullModel), PredictorConfig::default());
+        let mut j = job(&["a", "b"]);
+        j.want_prediction = true;
+        assert_eq!(p.run(&j), LlmResult::empty(&j));
+        assert_eq!(p.model_name(), "null");
+    }
+
+    #[test]
+    fn trim_prediction_stops_at_punctuation_and_length() {
+        let cases = [
+            ("適合出門，帶傘", 8, Some("適合出門")),
+            ("，適合出門", 8, Some("，適合出門")),
+            ("好！再見", 8, Some("好！")),
+            ("第一行\n第二行", 8, Some("第一行")),
+            ("一二三四五六七八九十", 4, Some("一二三四")),
+            ("\n開頭換行", 8, None),
+            ("  ", 8, None),
+            ("abc\u{0}def", 8, Some("abc")),
+            ("任何", 0, None),
+        ];
+        for (raw, n, want) in cases {
+            assert_eq!(trim_prediction(raw, n).as_deref(), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn tail_keeps_the_last_characters() {
+        assert_eq!(tail("一二三", 2), "二三");
+        assert_eq!(tail("一二三", 5), "一二三");
+        assert_eq!(tail("一二三", 0), "");
+        assert_eq!(tail("", 3), "");
+    }
+
+    struct Slow {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl LanguageModel for Slow {
+        fn score(&mut self, _: &str, c: &[String]) -> Option<Vec<f32>> {
+            let (lock, cv) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Some(vec![0.0; c.len()])
+        }
+
+        fn predict(&mut self, _: &str, _: usize) -> Option<String> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            "slow"
+        }
+    }
+
+    #[test]
+    fn worker_keeps_only_the_latest_job_per_context() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(Slow {
+                gate: Arc::clone(&gate),
+            }),
+            PredictorConfig::default(),
+        ));
+        let mk = |ctx, generation| LlmJob {
+            ctx,
+            generation,
+            ..job(&["a", "b"])
+        };
+        worker.submit(mk(1, 1));
+        std::thread::sleep(Duration::from_millis(50));
+        for g in 2..=5 {
+            worker.submit(mk(1, g));
+        }
+        worker.submit(mk(2, 1));
+        worker.submit(mk(3, 1));
+        worker.cancel(3);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        let got: Vec<(CtxId, u64)> = (0..3)
+            .map(|_| {
+                let r = worker
+                    .results()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                (r.ctx, r.generation)
+            })
+            .collect();
+        assert_eq!(got, [(1, 1), (1, 5), (2, 1)]);
+        assert!(
+            worker
+                .results()
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dropping_the_worker_stops_the_thread() {
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(NullModel),
+            PredictorConfig::default(),
+        ));
+        worker.submit(job(&["a"]));
+        worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        drop(worker);
+    }
+}
