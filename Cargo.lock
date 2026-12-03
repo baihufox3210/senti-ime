@@ -767,6 +767,7 @@ dependencies = [
  "ime-platform",
  "ime-predictor",
  "ime-protocol",
+ "zeroize",
 ]
 
 [[package]]

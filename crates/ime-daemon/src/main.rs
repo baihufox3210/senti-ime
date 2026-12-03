@@ -1,7 +1,7 @@
 use ime_core::llm::LlmResult;
 use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon};
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
-use ime_platform::{FileKeyStore, KeyStore, SystemKeyStore, harden_process, paths, transport};
+use ime_platform::{FileKeyStore, Key, KeyStore, SystemKeyStore, harden_process, paths, transport};
 use ime_predictor::{
     LanguageModel, NullModel, Predictor, PredictorConfig, PredictorHandle, PredictorWorker,
 };
@@ -41,7 +41,8 @@ const USAGE: &str = "\
   --endpoint PATH     IPC 位址
   --no-llm            停用語言模型
   --no-history        停用輸入紀錄
-  --dev-keys          紀錄金鑰改存在設定目錄的檔案（僅供開發，不使用系統金鑰庫）
+  --key-store KIND    紀錄金鑰存放處：auto（預設；已有檔案金鑰就用檔案，否則用系統金鑰庫，
+                      無法使用且尚無紀錄時改用設定目錄的檔案）、system、file
   --no-harden         不關閉 core dump 與 ptrace（方便除錯）
   -h, --help          顯示說明";
 
@@ -55,6 +56,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum KeyBackend {
+    #[default]
+    Auto,
+    System,
+    File,
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     lexicon: Option<PathBuf>,
@@ -64,7 +73,7 @@ struct Args {
     endpoint: Option<String>,
     no_llm: bool,
     no_history: bool,
-    dev_keys: bool,
+    key_store: KeyBackend,
     no_harden: bool,
 }
 
@@ -89,7 +98,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
             }
             "--no-llm" => a.no_llm = true,
             "--no-history" => a.no_history = true,
-            "--dev-keys" => a.dev_keys = true,
+            "--key-store" => {
+                a.key_store = match value()?.as_str() {
+                    "auto" => KeyBackend::Auto,
+                    "system" => KeyBackend::System,
+                    "file" => KeyBackend::File,
+                    v => return Err(format!("--key-store 只接受 auto、system、file：{v}")),
+                };
+            }
             "--no-harden" => a.no_harden = true,
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("未知參數：{other}\n\n{USAGE}")),
@@ -124,20 +140,44 @@ fn boosted(base: &MemLexicon, rec: &mut Recorder) -> MemLexicon {
     }
 }
 
-fn open_history(dev_keys: bool) -> Option<Recorder> {
-    let key = if dev_keys {
-        FileKeyStore::new(paths::config_dir().join("keys")).get_or_create(HISTORY_KEY)
-    } else {
-        SystemKeyStore::new().get_or_create(HISTORY_KEY)
-    };
-    let key = match key {
+fn auto_key(file: &FileKeyStore, system: &dyn KeyStore, has_history: bool) -> io::Result<Key> {
+    if file.has(HISTORY_KEY) {
+        return file.get_or_create(HISTORY_KEY);
+    }
+    match system.get_or_create(HISTORY_KEY) {
+        Ok(k) => Ok(k),
+        Err(e) if !has_history => {
+            log!(
+                "系統金鑰庫無法使用（{e}），改把紀錄金鑰存在 {}",
+                file.dir.display()
+            );
+            file.get_or_create(HISTORY_KEY)
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("系統金鑰庫無法使用，而既有紀錄可能是用它加密的：{e}"),
+        )),
+    }
+}
+
+fn history_key(backend: KeyBackend, history: &Path) -> io::Result<Key> {
+    let file = FileKeyStore::new(paths::config_dir().join("keys"));
+    match backend {
+        KeyBackend::File => file.get_or_create(HISTORY_KEY),
+        KeyBackend::System => SystemKeyStore::new().get_or_create(HISTORY_KEY),
+        KeyBackend::Auto => auto_key(&file, &SystemKeyStore::new(), history.exists()),
+    }
+}
+
+fn open_history(backend: KeyBackend) -> Option<Recorder> {
+    let path = paths::data_dir().join(HISTORY_FILE);
+    let key = match history_key(backend, &path) {
         Ok(k) => k,
         Err(e) => {
             log!("無法取得紀錄金鑰，本次停用輸入紀錄：{e}");
             return None;
         }
     };
-    let path = paths::data_dir().join(HISTORY_FILE);
     let store = match FileStore::open(path.clone(), &key) {
         Ok(s) => s,
         Err(e) => {
@@ -466,10 +506,10 @@ fn run(args: Args) -> io::Result<()> {
     }
     if let Some(rx) = history_rx {
         let shared = Arc::clone(&shared);
-        let dev_keys = args.dev_keys;
+        let key_store = args.key_store;
         thread::Builder::new()
             .name("history".into())
-            .spawn(move || history_worker(&shared, || open_history(dev_keys), base, rx))?;
+            .spawn(move || history_worker(&shared, || open_history(key_store), base, rx))?;
     }
 
     let endpoint = args.endpoint.unwrap_or_else(paths::ipc_endpoint);
@@ -531,6 +571,7 @@ mod tests {
     use ime_core::llm::LlmJob;
     use ime_protocol::{Action, KeyEvent, NamedKey, Response};
     use std::os::unix::net::UnixStream;
+    use zeroize::Zeroizing;
 
     fn args(v: &[&str]) -> Result<Option<Args>, String> {
         parse_args(v.iter().map(|s| s.to_string()))
@@ -550,14 +591,16 @@ mod tests {
             "--llm-threads",
             "4",
             "--no-history",
-            "--dev-keys",
+            "--key-store",
+            "file",
         ])
         .unwrap()
         .unwrap();
         assert_eq!(a.lexicon, Some("a.tsv".into()));
         assert_eq!(a.model, Some("m.gguf".into()));
         assert_eq!(a.llm_threads, Some(4));
-        assert!(a.no_history && a.dev_keys && !a.no_llm);
+        assert!(a.no_history && !a.no_llm);
+        assert_eq!(a.key_store, KeyBackend::File);
         assert_eq!(args(&["--help"]), Ok(None));
     }
 
@@ -567,6 +610,8 @@ mod tests {
         assert!(args(&["--llm-threads", "0"]).is_err());
         assert!(args(&["--llm-threads", "x"]).is_err());
         assert!(args(&["--bogus"]).unwrap_err().contains("未知參數"));
+        assert!(args(&["--key-store", "kwallet"]).is_err());
+        assert_eq!(args(&[]).unwrap().unwrap().key_store, KeyBackend::Auto);
     }
 
     #[test]
@@ -928,5 +973,58 @@ mod tests {
         let n = Arc::new(AtomicUsize::new(1));
         drop(ConnGuard(Arc::clone(&n)));
         assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    struct FakeSystem(Option<[u8; 32]>, AtomicUsize);
+
+    impl KeyStore for FakeSystem {
+        fn get_or_create(&self, _: &str) -> io::Result<Key> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0
+                .map(Zeroizing::new)
+                .ok_or_else(|| io::Error::other("no secret service"))
+        }
+    }
+
+    fn system(key: Option<[u8; 32]>) -> FakeSystem {
+        FakeSystem(key, AtomicUsize::new(0))
+    }
+
+    #[test]
+    fn auto_key_prefers_an_existing_file_key() {
+        let dir = TempDir::new();
+        let file = FileKeyStore::new(&dir.0);
+        let want = file.get_or_create(HISTORY_KEY).unwrap();
+        let sys = system(Some([9; 32]));
+        assert_eq!(auto_key(&file, &sys, true).unwrap(), want);
+        assert_eq!(sys.1.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn auto_key_uses_the_system_store_when_it_works() {
+        let dir = TempDir::new();
+        let file = FileKeyStore::new(&dir.0);
+        assert_eq!(
+            *auto_key(&file, &system(Some([9; 32])), false).unwrap(),
+            [9; 32]
+        );
+        assert!(!file.has(HISTORY_KEY));
+    }
+
+    #[test]
+    fn auto_key_falls_back_to_a_file_on_a_fresh_install() {
+        let dir = TempDir::new();
+        let file = FileKeyStore::new(&dir.0);
+        let k = auto_key(&file, &system(None), false).unwrap();
+        assert!(file.has(HISTORY_KEY));
+        assert_eq!(file.get_or_create(HISTORY_KEY).unwrap(), k);
+    }
+
+    #[test]
+    fn auto_key_refuses_to_replace_the_key_of_existing_history() {
+        let dir = TempDir::new();
+        let file = FileKeyStore::new(&dir.0);
+        assert!(auto_key(&file, &system(None), true).is_err());
+        assert!(!file.has(HISTORY_KEY));
     }
 }

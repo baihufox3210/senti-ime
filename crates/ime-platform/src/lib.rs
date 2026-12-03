@@ -410,6 +410,14 @@ impl FileKeyStore {
         std::fs::create_dir_all(&self.dir)
     }
 
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.key"))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        check_name(name).is_ok() && self.path(name).exists()
+    }
+
     fn read(&self, path: &Path) -> io::Result<Option<Key>> {
         let mut f = match secret_options().read(true).open(path) {
             Ok(f) => f,
@@ -430,7 +438,7 @@ impl FileKeyStore {
 impl KeyStore for FileKeyStore {
     fn get_or_create(&self, name: &str) -> io::Result<Key> {
         check_name(name)?;
-        let path = self.dir.join(format!("{name}.key"));
+        let path = self.path(name);
         if let Some(k) = self.read(&path)? {
             return Ok(k);
         }
@@ -492,6 +500,17 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(*a, [0u8; KEY_LEN]);
         assert_ne!(a, store.get_or_create("other").unwrap());
+    }
+
+    #[test]
+    fn has_reports_existing_keys_only() {
+        let dir = TempDir::new();
+        let store = FileKeyStore::new(dir.0.join("keys"));
+        assert!(!store.has("history"));
+        store.get_or_create("history").unwrap();
+        assert!(store.has("history"));
+        assert!(!store.has("other"));
+        assert!(!store.has("../history"));
     }
 
     #[test]

@@ -17,3 +17,6 @@ ime-platform = { workspace = true, features = ["keyring"] }
 
 [features]
 llama = ["ime-predictor/llama"]
+
+[dev-dependencies]
+zeroize.workspace = true
