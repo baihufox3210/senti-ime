@@ -68,7 +68,10 @@ pub mod paths {
     pub fn ipc_endpoint() -> String {
         #[cfg(unix)]
         {
-            let dir = env_dir("XDG_RUNTIME_DIR").unwrap_or_else(std::env::temp_dir);
+            let dir = env_dir("XDG_RUNTIME_DIR").unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("{APP}-{uid}"))
+            });
             dir.join(format!("{APP}.sock"))
                 .to_string_lossy()
                 .into_owned()
@@ -81,22 +84,187 @@ pub mod paths {
 }
 
 pub mod transport {
-    //! 目前只實作 Unix；Windows 的 named pipe 實作同樣的介面即可。
     #[cfg(unix)]
     pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 
     #[cfg(unix)]
-    pub fn bind(endpoint: &str) -> std::io::Result<Listener> {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::remove_file(endpoint); // 清掉上次殘留
-        let l = Listener::bind(endpoint)?;
-        std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
-        Ok(l)
+    use std::io;
+    #[cfg(unix)]
+    use std::path::Path;
+
+    #[cfg(unix)]
+    fn refuse(msg: String) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, msg)
     }
 
     #[cfg(unix)]
-    pub fn connect(endpoint: &str) -> std::io::Result<Stream> {
+    fn check_private_dir(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() {
+            return Err(refuse(format!("{} 不是目錄", dir.display())));
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(refuse(format!("{} 不屬於目前使用者", dir.display())));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(refuse(format!(
+                "{} 的權限允許其他使用者存取（{:o}）",
+                dir.display(),
+                meta.mode() & 0o777
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn parent(endpoint: &Path) -> &Path {
+        endpoint
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
+    #[cfg(unix)]
+    pub fn bind(endpoint: &str) -> io::Result<Listener> {
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+        let path = Path::new(endpoint);
+        let dir = parent(path);
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        check_private_dir(dir)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{endpoint} 已存在且不是 socket，拒絕覆蓋"),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let listener = Listener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+
+    #[cfg(unix)]
+    pub fn connect(endpoint: &str) -> io::Result<Stream> {
+        check_private_dir(parent(Path::new(endpoint)))?;
         Stream::connect(endpoint)
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Dir(PathBuf);
+
+        impl Dir {
+            fn new() -> Self {
+                static N: AtomicUsize = AtomicUsize::new(0);
+                Dir(std::env::temp_dir().join(format!(
+                    "ime-transport-test-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                )))
+            }
+
+            fn sock(&self) -> String {
+                self.0
+                    .join("run")
+                    .join("d.sock")
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        }
+
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        fn mode(p: &Path) -> u32 {
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn bind_creates_a_private_directory_and_socket() {
+            let d = Dir::new();
+            let ep = d.sock();
+            let _l = bind(&ep).unwrap();
+            assert_eq!(mode(Path::new(&ep).parent().unwrap()), 0o700);
+            assert_eq!(mode(Path::new(&ep)), 0o600);
+            connect(&ep).unwrap();
+        }
+
+        #[test]
+        fn stale_socket_is_replaced() {
+            let d = Dir::new();
+            let ep = d.sock();
+            drop(bind(&ep).unwrap());
+            bind(&ep).unwrap();
+        }
+
+        #[test]
+        fn regular_file_at_endpoint_is_not_deleted() {
+            let d = Dir::new();
+            let ep = d.sock();
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .create(Path::new(&ep).parent().unwrap())
+                .unwrap();
+            std::fs::set_permissions(
+                Path::new(&ep).parent().unwrap(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            std::fs::write(&ep, "important").unwrap();
+            assert_eq!(bind(&ep).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(&ep).unwrap(), "important");
+        }
+
+        #[test]
+        fn shared_directory_is_refused_for_bind_and_connect() {
+            let d = Dir::new();
+            let ep = d.sock();
+            let dir = PathBuf::from(&ep).parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(
+                bind(&ep).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                connect(&ep).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+
+        #[test]
+        fn symlinked_directory_is_refused() {
+            let d = Dir::new();
+            let real = d.0.join("real");
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .create(&real)
+                .unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::symlink(&real, d.0.join("run")).unwrap();
+            assert_eq!(
+                bind(&d.sock()).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }
 
