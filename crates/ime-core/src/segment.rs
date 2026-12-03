@@ -1,5 +1,6 @@
 use crate::keymap::{Keymap, ZhuyinKey};
 use crate::lexicon::EnglishLexicon;
+use crate::punct;
 use crate::syllable::Syllable;
 use crate::{LangHint, RawKey};
 
@@ -29,6 +30,7 @@ pub struct Costs {
     pub en_number_base: f32,
     pub en_number_per_char: f32,
     pub space: f32,
+    pub punct: f32,
     pub max_en_word: usize,
 }
 
@@ -44,6 +46,7 @@ impl Default for Costs {
             en_number_base: 0.8,
             en_number_per_char: 0.1,
             space: 0.5,
+            punct: 0.5,
             max_en_word: 32,
         }
     }
@@ -214,6 +217,13 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
             continue;
         }
 
+        if k.hint != LangHint::En
+            && let Some(p) = punct::fullwidth(k.ch)
+        {
+            lat.relax(base, i, i + 1, costs.punct, || SpanKind::English(p.into()));
+            continue;
+        }
+
         if k.hint == LangHint::Zh {
             lat.relax(base, i, i + 1, costs.zh_unmapped, || {
                 SpanKind::English(k.ch.to_string())
@@ -225,7 +235,11 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
         let mut all_digit = true;
         for j in i..n {
             let kj = raw[j];
-            if kj.ch == ' ' || kj.hint == LangHint::Zh || chars == costs.max_en_word {
+            if kj.ch == ' '
+                || kj.hint == LangHint::Zh
+                || chars == costs.max_en_word
+                || (kj.hint != LangHint::En && punct::fullwidth(kj.ch).is_some())
+            {
                 break;
             }
             word.push(kj.ch);
@@ -292,6 +306,28 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_becomes_its_own_fullwidth_span() {
+        let raw = keys("su3<cl3>", LangHint::Auto);
+        let spans = seg(&raw, &none());
+        assert_eq!(texts(&spans), vec!["ㄋㄧˇ", "，", "ㄏㄠˇ", "。"]);
+        assert_covers(&spans, raw.len());
+    }
+
+    #[test]
+    fn punctuation_splits_english_words() {
+        let raw = keys("hello!", LangHint::Auto);
+        let spans = seg(&raw, &none());
+        assert_eq!(texts(&spans), vec!["hello", "！"]);
+    }
+
+    #[test]
+    fn forced_english_punctuation_stays_halfwidth() {
+        let raw = keys("hi!", LangHint::En);
+        let spans = seg(&raw, &none());
+        assert_eq!(texts(&spans), vec!["hi!"]);
+    }
+
+    #[test]
     fn full_zhuyin_syllable() {
         let raw = keys("e03", LangHint::Auto);
         let spans = seg(&raw, &none());
@@ -345,11 +381,11 @@ mod tests {
     #[test]
     fn unmapped_zh_key_falls_back_to_single_char() {
         let raw = vec![RawKey {
-            ch: '!',
+            ch: '@',
             hint: LangHint::Zh,
         }];
         let spans = seg(&raw, &none());
-        assert_eq!(texts(&spans), vec!["!"]);
+        assert_eq!(texts(&spans), vec!["@"]);
         assert_covers(&spans, 1);
     }
 

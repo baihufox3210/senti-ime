@@ -3,6 +3,7 @@ use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
 use crate::keymap::Keymap;
 use crate::lexicon::{EnglishLexicon, Lexicon};
 use crate::llm::{LlmJob, LlmResult};
+use crate::punct;
 use crate::segment::{Costs, Span, SpanKind, segment};
 use crate::{LangHint, RawKey};
 use ime_protocol::{
@@ -628,6 +629,9 @@ impl Engine {
                 pass_with(self.commit(ctx, None))
             };
         }
+        if empty && let Some(p) = punct::fullwidth(c) {
+            return eat(self.commit(ctx, Some(p.into())));
+        }
         if empty && (c == ' ' || (self.keymap.map(c).is_none() && !c.is_ascii_alphanumeric())) {
             return pass();
         }
@@ -749,7 +753,10 @@ impl Engine {
             return vec![];
         };
         let target = s.segments[i].clone();
-        let to_english = target.kind == SegKind::Zh;
+        let is_punct = s.raw[target.raw.clone()]
+            .iter()
+            .all(|k| k.hint != LangHint::En && punct::fullwidth(k.ch).is_some());
+        let to_english = target.kind == SegKind::Zh || is_punct;
         let mut range = target.raw.clone();
         let forced_en = |k: &RawKey| k.hint == LangHint::En;
         if !to_english && s.raw[range.clone()].iter().all(forced_en) {
@@ -1400,6 +1407,61 @@ mod tests {
         assert_eq!(e.composition(CTX), "妳");
         named(&mut e, NamedKey::Backspace);
         assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn punctuation_on_empty_composition_commits_fullwidth() {
+        let mut e = engine();
+        let r = press(&mut e, KeyEvent::char('<'));
+        assert!(r.handled);
+        assert!(r.actions.contains(&Action::Commit("，".into())));
+        assert_eq!(e.composition(CTX), "");
+    }
+
+    #[test]
+    fn punctuation_joins_composition_and_commits_with_it() {
+        let mut e = engine();
+        type_str(&mut e, "su3!cl3?");
+        assert_eq!(e.composition(CTX), "你！好？");
+        let r = named(&mut e, NamedKey::Enter);
+        assert!(r.actions.contains(&Action::Commit("你！好？".into())));
+    }
+
+    #[test]
+    fn comma_and_period_keys_stay_zhuyin() {
+        let mut e = engine();
+        type_str(&mut e, "su3,.");
+        assert_eq!(e.composition(CTX), "你,.");
+    }
+
+    #[test]
+    fn backspace_removes_punctuation() {
+        let mut e = engine();
+        type_str(&mut e, "su3>");
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "你");
+    }
+
+    #[test]
+    fn tab_toggles_punctuation_width() {
+        let mut e = engine();
+        type_str(&mut e, "su3?");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "你?");
+        named(&mut e, NamedKey::Tab);
+        assert_eq!(e.composition(CTX), "你？");
+    }
+
+    #[test]
+    fn punctuation_is_not_recorded_as_a_word() {
+        let mut e = engine();
+        type_str(&mut e, "su3cl3>");
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert!(e.take_effects().iter().any(|f| matches!(
+            f,
+            Effect::Committed { words, .. } if words == &["你好".to_string()]
+        )));
     }
 
     #[test]
