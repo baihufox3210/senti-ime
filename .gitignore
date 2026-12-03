@@ -2,6 +2,7 @@
 **/*.rs.bk
 
 shells/fcitx5/build/
+/build/
 *.o
 *.so
 *.a
