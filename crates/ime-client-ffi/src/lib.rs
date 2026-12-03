@@ -1,3 +1,5 @@
+#![allow(clippy::missing_safety_doc)]
+
 use ime_platform::{paths, transport};
 use ime_protocol::{Action, CtxId, Frame, FrameBuf, KeyEvent, NamedKey, ShellMsg};
 use std::collections::{HashMap, VecDeque};
@@ -262,8 +264,6 @@ unsafe fn client<'a>(c: *mut ImeClient) -> Option<&'a mut ImeClient> {
     unsafe { c.as_mut() }
 }
 
-/// # Safety
-/// `endpoint` 必須是 NULL 或以 NUL 結尾的合法字串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_new(endpoint: *const c_char) -> *mut ImeClient {
     let endpoint = if endpoint.is_null() {
@@ -274,8 +274,6 @@ pub unsafe extern "C" fn ime_client_new(endpoint: *const c_char) -> *mut ImeClie
     Box::into_raw(Box::new(ImeClient::new(endpoint)))
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或 `ime_client_new` 回傳、尚未釋放的指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_free(c: *mut ImeClient) {
     if !c.is_null() {
@@ -283,8 +281,6 @@ pub unsafe extern "C" fn ime_client_free(c: *mut ImeClient) {
     }
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_fd(c: *mut ImeClient) -> c_int {
     let Some(c) = (unsafe { client(c) }) else {
@@ -294,15 +290,11 @@ pub unsafe extern "C" fn ime_client_fd(c: *mut ImeClient) -> c_int {
     c.raw_fd()
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_current_fd(c: *mut ImeClient) -> c_int {
     unsafe { client(c) }.map_or(-1, |c| c.raw_fd())
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_read_ready(c: *mut ImeClient) {
     if let Some(c) = unsafe { client(c) } {
@@ -317,8 +309,6 @@ fn send(c: *mut ImeClient, ctx: CtxId, msg: ShellMsg) -> c_int {
     }
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標；`program` 必須是 NULL 或合法字串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_focus_in(
     c: *mut ImeClient,
@@ -330,29 +320,21 @@ pub unsafe extern "C" fn ime_focus_in(
     send(c, ctx, ShellMsg::FocusIn { ctx, program, caps })
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_focus_out(c: *mut ImeClient, ctx: u64) -> c_int {
     send(c, ctx, ShellMsg::FocusOut { ctx })
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_reset(c: *mut ImeClient, ctx: u64) -> c_int {
     send(c, ctx, ShellMsg::Reset { ctx })
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_destroy(c: *mut ImeClient, ctx: u64) -> c_int {
     send(c, ctx, ShellMsg::Destroy { ctx })
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標；`text` 必須是 NULL 或合法字串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_surrounding(
     c: *mut ImeClient,
@@ -364,8 +346,6 @@ pub unsafe extern "C" fn ime_surrounding(
     send(c, ctx, ShellMsg::Surrounding { ctx, text, cursor })
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_key(
     c: *mut ImeClient,
@@ -385,8 +365,6 @@ pub unsafe extern "C" fn ime_key(
     send(c, ctx, ShellMsg::Key { ctx, key })
 }
 
-/// # Safety
-/// `c` 必須是 NULL 或有效的用戶端指標；`f` 在呼叫期間必須有效。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_drain(
     c: *mut ImeClient,
