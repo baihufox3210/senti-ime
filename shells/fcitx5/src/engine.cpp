@@ -1,0 +1,294 @@
+#include "engine.h"
+
+#include <fcitx-utils/capabilityflags.h>
+#include <fcitx-utils/keysym.h>
+#include <fcitx/addonfactory.h>
+#include <fcitx/addonmanager.h>
+#include <fcitx/candidatelist.h>
+#include <fcitx/inputcontextmanager.h>
+#include <fcitx/inputpanel.h>
+#include <fcitx/userinterface.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace {
+
+constexpr int kPageSize = 9;
+
+uint32_t namedKey(fcitx::KeySym s) {
+    switch (s) {
+    case FcitxKey_BackSpace: return IME_KEY_BACKSPACE;
+    case FcitxKey_Return:
+    case FcitxKey_KP_Enter: return IME_KEY_ENTER;
+    case FcitxKey_Escape: return IME_KEY_ESCAPE;
+    case FcitxKey_Tab: return IME_KEY_TAB;
+    case FcitxKey_Left: return IME_KEY_LEFT;
+    case FcitxKey_Right: return IME_KEY_RIGHT;
+    case FcitxKey_Up: return IME_KEY_UP;
+    case FcitxKey_Down: return IME_KEY_DOWN;
+    case FcitxKey_Delete: return IME_KEY_DELETE;
+    case FcitxKey_Home: return IME_KEY_HOME;
+    case FcitxKey_End: return IME_KEY_END;
+    case FcitxKey_Page_Up: return IME_KEY_PAGE_UP;
+    case FcitxKey_Page_Down: return IME_KEY_PAGE_DOWN;
+    default: return IME_KEY_NONE;
+    }
+}
+
+uint32_t modsOf(const fcitx::Key &key) {
+    uint32_t m = 0;
+    if (key.states().test(fcitx::KeyState::Shift)) m |= IME_MOD_SHIFT;
+    if (key.states().test(fcitx::KeyState::Ctrl)) m |= IME_MOD_CTRL;
+    if (key.states().test(fcitx::KeyState::Alt)) m |= IME_MOD_ALT;
+    if (key.states().test(fcitx::KeyState::Super)) m |= IME_MOD_SUPER;
+    return m;
+}
+
+uint32_t capsOf(fcitx::InputContext *ic) {
+    auto f = ic->capabilityFlags();
+    uint32_t c = 0;
+    if (f.test(fcitx::CapabilityFlag::Password)) c |= IME_CAP_PASSWORD;
+    if (f.test(fcitx::CapabilityFlag::Sensitive)) c |= IME_CAP_SENSITIVE;
+    if (f.test(fcitx::CapabilityFlag::Preedit)) c |= IME_CAP_PREEDIT;
+    if (f.test(fcitx::CapabilityFlag::SurroundingText)) c |= IME_CAP_SURROUNDING_TEXT;
+    return c;
+}
+
+bool isPassword(fcitx::InputContext *ic) {
+    return ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
+}
+
+bool isPrivate(fcitx::InputContext *ic) {
+    auto f = ic->capabilityFlags();
+    return f.test(fcitx::CapabilityFlag::Password) || f.test(fcitx::CapabilityFlag::Sensitive);
+}
+
+uint32_t charsToBytes(const std::string &s, unsigned chars) {
+    size_t i = 0;
+    while (i < s.size() && chars > 0) {
+        ++i;
+        while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
+        --chars;
+    }
+    return static_cast<uint32_t>(i);
+}
+
+fcitx::TextFormatFlags formatOf(uint32_t style) {
+    if (style & IME_STYLE_GHOST) {
+        return fcitx::TextFormatFlags{fcitx::TextFormatFlag::Italic, fcitx::TextFormatFlag::DontCommit};
+    }
+    fcitx::TextFormatFlags f;
+    if (style & IME_STYLE_UNDERLINE) f |= fcitx::TextFormatFlag::Underline;
+    if (style & IME_STYLE_HIGHLIGHT) f |= fcitx::TextFormatFlag::HighLight;
+    if (style & IME_STYLE_AUTO_CORRECTED) f |= fcitx::TextFormatFlag::Bold;
+    return f;
+}
+
+class SentiCandidate : public fcitx::CandidateWord {
+public:
+    SentiCandidate(SentiImeEngine *engine, std::string text, int index)
+        : fcitx::CandidateWord(fcitx::Text(std::move(text))), engine_(engine), index_(index) {}
+
+    void select(fcitx::InputContext *ic) const override { engine_->selectCandidate(ic, index_); }
+
+private:
+    SentiImeEngine *engine_;
+    int index_;
+};
+
+}
+
+SentiImeEngine::SentiImeEngine(fcitx::Instance *instance)
+    : instance_(instance), client_(ime_client_new(nullptr)) {
+    watchers_.emplace_back(instance_->watchEvent(
+        fcitx::EventType::InputContextDestroyed, fcitx::EventWatcherPhase::Default,
+        [this](fcitx::Event &e) {
+            auto *ic = static_cast<fcitx::InputContextEvent &>(e).inputContext();
+            if (auto id = knownId(ic)) {
+                forget(ic);
+                ime_destroy(client_, *id);
+            }
+        }));
+    watchers_.emplace_back(instance_->watchEvent(
+        fcitx::EventType::InputContextSurroundingTextUpdated, fcitx::EventWatcherPhase::Default,
+        [this](fcitx::Event &e) {
+            auto *ic = static_cast<fcitx::InputContextEvent &>(e).inputContext();
+            if (auto id = knownId(ic)) sendSurrounding(ic, *id);
+        }));
+    watchFd();
+}
+
+SentiImeEngine::~SentiImeEngine() {
+    watchers_.clear();
+    ioEvent_.reset();
+    ime_client_free(client_);
+}
+
+uint64_t SentiImeEngine::idFor(fcitx::InputContext *ic) {
+    auto [it, inserted] = ids_.try_emplace(ic->uuid(), nextId_);
+    if (inserted) {
+        uuids_.emplace(nextId_, ic->uuid());
+        ++nextId_;
+    }
+    return it->second;
+}
+
+std::optional<uint64_t> SentiImeEngine::knownId(fcitx::InputContext *ic) const {
+    auto it = ids_.find(ic->uuid());
+    if (it == ids_.end()) return std::nullopt;
+    return it->second;
+}
+
+void SentiImeEngine::forget(fcitx::InputContext *ic) {
+    auto it = ids_.find(ic->uuid());
+    if (it == ids_.end()) return;
+    uuids_.erase(it->second);
+    ids_.erase(it);
+}
+
+fcitx::InputContext *SentiImeEngine::find(uint64_t id) {
+    auto it = uuids_.find(id);
+    if (it == uuids_.end()) return nullptr;
+    return instance_->inputContextManager().findByUUID(it->second);
+}
+
+void SentiImeEngine::sendSurrounding(fcitx::InputContext *ic, uint64_t id) {
+    if (isPrivate(ic) || !ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) return;
+    const auto &st = ic->surroundingText();
+    if (!st.isValid()) return;
+    ime_surrounding(client_, id, st.text().c_str(), charsToBytes(st.text(), st.cursor()));
+    apply();
+}
+
+void SentiImeEngine::activate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) {
+    auto *ic = event.inputContext();
+    uint64_t id = idFor(ic);
+    ime_focus_in(client_, id, ic->program().c_str(), capsOf(ic));
+    sendSurrounding(ic, id);
+    apply();
+    watchFd();
+}
+
+void SentiImeEngine::deactivate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) {
+    auto *ic = event.inputContext();
+    if (auto id = knownId(ic)) {
+        ime_focus_out(client_, *id);
+        apply();
+    }
+    ic->inputPanel().reset();
+    ic->updatePreedit();
+    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+}
+
+void SentiImeEngine::reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) {
+    if (auto id = knownId(event.inputContext())) {
+        ime_reset(client_, *id);
+        apply();
+    }
+}
+
+void SentiImeEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &keyEvent) {
+    if (keyEvent.isRelease()) return;
+    auto *ic = keyEvent.inputContext();
+    if (isPassword(ic)) return;
+
+    const auto &key = keyEvent.key();
+    uint32_t named = namedKey(key.sym());
+    uint32_t uni = named ? 0 : fcitx::Key::keySymToUnicode(key.sym());
+    if (!named && uni == 0) return;
+
+    int handled = ime_key(client_, idFor(ic), uni, named, modsOf(key));
+    apply();
+    watchFd();
+    if (handled) keyEvent.filterAndAccept();
+}
+
+void SentiImeEngine::selectCandidate(fcitx::InputContext *ic, int index) {
+    if (index < 0 || index >= kPageSize) return;
+    ime_key(client_, idFor(ic), static_cast<uint32_t>('1' + index), IME_KEY_NONE, 0);
+    apply();
+    watchFd();
+}
+
+void SentiImeEngine::apply() { ime_client_drain(client_, &SentiImeEngine::onAction, this); }
+
+void SentiImeEngine::watchFd() {
+    int fd = ime_client_fd(client_);
+    if (fd == watchedFd_ && ioEvent_ && ioEvent_->isEnabled()) return;
+    ioEvent_.reset();
+    watchedFd_ = fd;
+    if (fd < 0) return;
+    ioEvent_ = instance_->eventLoop().addIOEvent(
+        fd, fcitx::IOEventFlags{fcitx::IOEventFlag::In, fcitx::IOEventFlag::Err, fcitx::IOEventFlag::Hup},
+        [this](fcitx::EventSourceIO *src, int, fcitx::IOEventFlags) {
+            ime_client_read_ready(client_);
+            apply();
+            if (ime_client_current_fd(client_) != watchedFd_) src->setEnabled(false);
+            return true;
+        });
+}
+
+void SentiImeEngine::onAction(void *user, const ImeAction *a) {
+    auto *self = static_cast<SentiImeEngine *>(user);
+    auto *ic = self->find(a->ctx);
+    if (!ic) return;
+
+    switch (a->kind) {
+    case IME_ACT_COMMIT:
+        ic->inputPanel().setClientPreedit(fcitx::Text());
+        ic->updatePreedit();
+        ic->commitString(a->text);
+        break;
+
+    case IME_ACT_PREEDIT_BEGIN:
+        self->preedit_ = fcitx::Text();
+        self->preeditCursor_ = a->value;
+        break;
+
+    case IME_ACT_PREEDIT_SEG: self->preedit_.append(std::string(a->text), formatOf(a->value)); break;
+
+    case IME_ACT_PREEDIT_END:
+        self->preedit_.setCursor(static_cast<int>(self->preeditCursor_));
+        if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
+            ic->inputPanel().setClientPreedit(self->preedit_);
+        } else {
+            ic->inputPanel().setPreedit(self->preedit_);
+        }
+        ic->updatePreedit();
+        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        break;
+
+    case IME_ACT_CANDS_BEGIN:
+        self->cands_.clear();
+        self->candSel_ = a->value;
+        break;
+
+    case IME_ACT_CAND: self->cands_.emplace_back(a->text); break;
+
+    case IME_ACT_CANDS_END:
+        if (self->cands_.empty()) {
+            ic->inputPanel().setCandidateList(nullptr);
+        } else {
+            auto list = std::make_unique<fcitx::CommonCandidateList>();
+            list->setPageSize(kPageSize);
+            list->setLabels({"1. ", "2. ", "3. ", "4. ", "5. ", "6. ", "7. ", "8. ", "9. "});
+            int n = static_cast<int>(std::min<size_t>(self->cands_.size(), kPageSize));
+            for (int i = 0; i < n; ++i) {
+                list->append<SentiCandidate>(self, self->cands_[i], i);
+            }
+            list->setGlobalCursorIndex(std::min(static_cast<int>(self->candSel_), n - 1));
+            ic->inputPanel().setCandidateList(std::move(list));
+        }
+        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        break;
+    }
+}
+
+class SentiImeFactory : public fcitx::AddonFactory {
+    fcitx::AddonInstance *create(fcitx::AddonManager *manager) override {
+        return new SentiImeEngine(manager->instance());
+    }
+};
+
+FCITX_ADDON_FACTORY(SentiImeFactory);
