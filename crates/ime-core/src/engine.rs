@@ -326,26 +326,10 @@ impl CtxState {
             .filter(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)))
     }
 
-    fn cand_anchor(&self) -> Option<usize> {
-        self.zh_spans()
-            .find(|sp| sp.end == self.cursor)
-            .or_else(|| self.zh_spans().find(|sp| sp.start == self.cursor))
-            .map(|sp| sp.end)
-    }
-
-    fn en_word_at_cursor(&self) -> Option<&Segment> {
-        let word =
-            |g: &&Segment| g.kind == SegKind::En && g.text.chars().any(|c| c.is_ascii_alphabetic());
-        self.segments
-            .iter()
-            .filter(word)
-            .find(|g| g.raw.end == self.cursor)
-            .or_else(|| {
-                self.segments
-                    .iter()
-                    .filter(word)
-                    .find(|g| g.raw.start == self.cursor)
-            })
+    fn en_word(&self, at: impl Fn(&Segment) -> bool) -> Option<&Segment> {
+        self.segments.iter().find(|g| {
+            g.kind == SegKind::En && g.text.chars().any(|c| c.is_ascii_alphabetic()) && at(g)
+        })
     }
 
     fn pending_letter_run(&self) -> Option<Range<usize>> {
@@ -689,32 +673,56 @@ impl Engine {
         eat(self.changed(ctx))
     }
 
-    fn cands_at_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
-        let english = |raw: Range<usize>, items: Vec<String>| {
-            items.into_iter().map(move |text| Candidate {
-                text,
-                raw: raw.clone(),
-                syllables: 0,
-                cost: 0.0,
-            })
-        };
-        if let Some(g) = s.en_word_at_cursor() {
-            let items = std::iter::once(g.text.clone())
-                .chain(english::alternatives(&g.text, en, EN_CANDIDATES))
-                .collect();
-            return english(g.raw.clone(), items).collect();
+    fn english_cands(raw: Range<usize>, items: Vec<String>) -> impl Iterator<Item = Candidate> {
+        items.into_iter().map(move |text| Candidate {
+            text,
+            raw: raw.clone(),
+            syllables: 0,
+            cost: 0.0,
+        })
+    }
+
+    fn english_word_cands(g: &Segment, en: &EnglishLexicon) -> Vec<Candidate> {
+        let items = std::iter::once(g.text.clone())
+            .chain(english::alternatives(&g.text, en, EN_CANDIDATES))
+            .collect();
+        Self::english_cands(g.raw.clone(), items).collect()
+    }
+
+    fn cands_after_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
+        if s.zh_spans().any(|sp| sp.start == s.cursor) {
+            return s.decoder.candidates_at(&s.spans, lex, s.cursor);
         }
-        let Some(end) = s.cand_anchor() else {
+        s.en_word(|g| g.raw.start == s.cursor)
+            .map(|g| Self::english_word_cands(g, en))
+            .unwrap_or_default()
+    }
+
+    fn cands_before_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
+        if let Some(g) = s.en_word(|g| g.raw.end == s.cursor) {
+            return Self::english_word_cands(g, en);
+        }
+        if !s.zh_spans().any(|sp| sp.end == s.cursor) {
             return Vec::new();
-        };
-        let zh = s.decoder.candidates_ending_at(&s.spans, lex, end);
+        }
+        let zh = s.decoder.candidates_ending_at(&s.spans, lex, s.cursor);
         let Some(run) = s.pending_letter_run() else {
             return zh;
         };
         let word: String = s.raw[run.clone()].iter().map(|k| k.ch).collect();
-        english(run, english::alternatives(&word, en, EN_CANDIDATES))
+        Self::english_cands(run, english::alternatives(&word, en, EN_CANDIDATES))
             .chain(zh)
             .collect()
+    }
+
+    fn cands_at_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
+        if !s.at_end() {
+            let after = Self::cands_after_cursor(s, lex, en);
+            if !after.is_empty() {
+                return after;
+            }
+        }
+        Self::cands_before_cursor(s, lex, en)
     }
 
     fn open_cands(&mut self, ctx: CtxId) -> Vec<Action> {
@@ -1776,6 +1784,39 @@ mod tests {
     }
 
     #[test]
+    fn down_in_the_middle_picks_the_english_word_after_the_cursor() {
+        let mut e = engine_en();
+        type_str(&mut e, "teh su3");
+        named(&mut e, NamedKey::Home);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["teh", "the", "tea"]);
+    }
+
+    #[test]
+    fn down_before_a_space_falls_back_to_the_word_before_the_cursor() {
+        let mut e = engine_en();
+        type_str(&mut e, "teh su3");
+        named(&mut e, NamedKey::Home);
+        for _ in 0..3 {
+            named(&mut e, NamedKey::Right);
+        }
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["teh", "the", "tea"]);
+    }
+
+    #[test]
+    fn down_in_the_middle_picks_the_chinese_after_the_cursor() {
+        let mut e = engine_en();
+        type_str(&mut e, "teh su3");
+        named(&mut e, NamedKey::Home);
+        for _ in 0..4 {
+            named(&mut e, NamedKey::Right);
+        }
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r)[0], "你");
+    }
+
+    #[test]
     fn chinese_candidates_win_when_the_cursor_ends_a_syllable() {
         let mut e = engine_en();
         type_str(&mut e, "su3");
@@ -1802,7 +1843,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_window_lists_words_ending_at_cursor() {
+    fn candidate_window_lists_words_before_the_end_and_after_the_cursor_elsewhere() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
         assert_eq!(segment_texts(&e), ["天氣"]);
@@ -1811,16 +1852,20 @@ mod tests {
         named(&mut e, NamedKey::Escape);
         named(&mut e, NamedKey::Left);
         let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_items(&r), ["天", "添"]);
+        assert_eq!(candidate_items(&r), ["氣", "器"]);
+        named(&mut e, NamedKey::Escape);
+        named(&mut e, NamedKey::Home);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["天氣", "天", "添"]);
     }
 
     #[test]
     fn editing_one_char_keeps_word_bound() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
-        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('2'));
+        press(&mut e, KeyEvent::char('3'));
         assert_eq!(segment_texts(&e), ["添氣"]);
         assert!(e.ctxs[&CTX].segments[0].locked);
 
@@ -1840,7 +1885,9 @@ mod tests {
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Down);
         let r = named(&mut e, NamedKey::Left);
-        assert_eq!(candidate_items(&r), ["天", "添"]);
+        assert_eq!(candidate_items(&r), ["氣", "器"]);
+        let r = named(&mut e, NamedKey::Left);
+        assert_eq!(candidate_items(&r), ["天氣", "天", "添"]);
     }
 
     #[test]
@@ -1878,10 +1925,11 @@ mod tests {
     fn inserting_inside_a_bound_word_keeps_both_halves() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
-        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('2'));
+        press(&mut e, KeyEvent::char('3'));
         assert_eq!(segment_texts(&e), ["添氣"]);
+        named(&mut e, NamedKey::Right);
         type_str(&mut e, "wu0 ");
         assert_eq!(e.composition(CTX), "添天氣");
         assert!(e.ctxs[&CTX].segments[0].locked);
@@ -1891,9 +1939,9 @@ mod tests {
     fn deleting_inside_a_bound_word_keeps_the_rest() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
-        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('2'));
+        press(&mut e, KeyEvent::char('3'));
         named(&mut e, NamedKey::End);
         named(&mut e, NamedKey::Backspace);
         assert_eq!(e.composition(CTX), "添");

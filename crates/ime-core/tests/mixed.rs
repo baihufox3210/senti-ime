@@ -164,12 +164,13 @@ fn candidate_window_lists_words_ending_at_cursor() {
 fn editing_one_char_keeps_the_word() {
     let mut e = engine(false);
     type_str(&mut e, "su3cl3");
-    named(&mut e, NamedKey::Left);
+    named(&mut e, NamedKey::Home);
     let r = named(&mut e, NamedKey::Down);
-    assert_eq!(candidates(&r), ["你", "妳", "擬"]);
-    press(&mut e, KeyEvent::char('2'));
+    assert_eq!(candidates(&r), ["你好", "你", "妳", "擬"]);
+    press(&mut e, KeyEvent::char('3'));
     assert_eq!(e.composition(CTX), "妳好");
 
+    named(&mut e, NamedKey::Right);
     type_str(&mut e, "e03");
     assert_eq!(e.composition(CTX), "妳感好");
     let r = named(&mut e, NamedKey::Enter);
@@ -303,9 +304,9 @@ fn ghost_text_is_accepted_with_right_arrow() {
 fn committed_words_follow_the_chosen_text() {
     let mut e = engine(false);
     type_str(&mut e, "su3cl3");
-    named(&mut e, NamedKey::Left);
+    named(&mut e, NamedKey::Home);
     named(&mut e, NamedKey::Down);
-    press(&mut e, KeyEvent::char('2'));
+    press(&mut e, KeyEvent::char('3'));
     named(&mut e, NamedKey::End);
     type_str(&mut e, " docker");
     e.take_effects();
