@@ -1,8 +1,22 @@
 pragma Singleton
 import QtQuick
+import QtCore
 
 QtObject {
-    readonly property bool dark: Qt.styleHints.colorScheme === Qt.ColorScheme.Dark
+    id: root
+
+    property Settings store: Settings {
+        category: "appearance"
+        property string mode: "system"
+    }
+
+    readonly property string mode: store.mode === "light" || store.mode === "dark" ? store.mode : "system"
+    readonly property bool dark: mode === "dark"
+                                 || (mode === "system" && Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
+
+    function setMode(value) {
+        store.mode = value
+    }
 
     readonly property color bg: dark ? "#1e1f22" : "#f5f6f8"
     readonly property color surface: dark ? "#2b2d31" : "#ffffff"

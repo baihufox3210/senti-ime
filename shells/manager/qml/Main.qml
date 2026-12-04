@@ -6,13 +6,15 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: window
 
-    width: 560
+    width: 760
     height: 720
-    minimumWidth: 440
+    minimumWidth: 700
     minimumHeight: 520
     visible: true
     title: "Senti 注音"
     color: Theme.bg
+
+    readonly property var titles: ["輸入測試", "個人詞彙"]
 
     function toast(message) {
         toastText.text = message
@@ -25,8 +27,82 @@ ApplicationWindow {
         function onFailed(message) { window.toast(message.length > 0 ? message : "操作失敗") }
     }
 
-    header: Rectangle {
-        implicitHeight: 52
+    Rectangle {
+        id: sidebar
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        width: Math.max(92, Math.round(window.width * 0.11))
+        color: Theme.surface
+
+        Rectangle {
+            anchors.right: parent.right
+            width: 1
+            height: parent.height
+            color: Theme.border
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 8
+            anchors.rightMargin: 9
+            spacing: 4
+
+            Text {
+                text: "Senti 注音"
+                color: Theme.text
+                font.bold: true
+                font.pixelSize: 13
+                Layout.leftMargin: 4
+                Layout.topMargin: 4
+                Layout.bottomMargin: 12
+            }
+
+            Repeater {
+                model: window.titles
+                delegate: Rectangle {
+                    id: item
+                    required property string modelData
+                    required property int index
+                    readonly property bool current: pages.currentIndex === index
+                    Layout.fillWidth: true
+                    implicitHeight: 38
+                    radius: Theme.radius
+                    color: current ? Theme.surfaceHover : (hover.hovered ? Theme.bg : "transparent")
+
+                    HoverHandler { id: hover }
+                    TapHandler { onTapped: pages.currentIndex = item.index }
+
+                    Rectangle {
+                        visible: item.current
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 3
+                        height: 16
+                        radius: 2
+                        color: Theme.accent
+                    }
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: item.modelData
+                        color: item.current ? Theme.text : Theme.textDim
+                        font.bold: item.current
+                    }
+                }
+            }
+
+            Item { Layout.fillHeight: true }
+        }
+    }
+
+    Rectangle {
+        id: topBar
+        anchors.top: parent.top
+        anchors.left: sidebar.right
+        anchors.right: parent.right
+        height: 52
         color: Theme.bg
 
         Rectangle {
@@ -36,57 +112,40 @@ ApplicationWindow {
             color: Theme.border
         }
 
-        RowLayout {
-            anchors.fill: parent
+        Text {
+            anchors.left: parent.left
             anchors.leftMargin: Theme.pad
+            anchors.verticalCenter: parent.verticalCenter
+            text: window.titles[pages.currentIndex]
+            color: Theme.text
+            font.bold: true
+            font.pixelSize: 15
+        }
+
+        ThemeToggle {
+            anchors.right: parent.right
             anchors.rightMargin: Theme.pad
-            spacing: 4
-
-            Repeater {
-                model: ["個人詞彙", "輸入測試"]
-                delegate: Item {
-                    id: tab
-                    required property string modelData
-                    required property int index
-                    readonly property bool current: pages.currentIndex === index
-                    implicitWidth: label.implicitWidth + 28
-                    Layout.fillHeight: true
-
-                    Text {
-                        id: label
-                        anchors.centerIn: parent
-                        text: tab.modelData
-                        color: tab.current ? Theme.text : Theme.textDim
-                        font.bold: tab.current
-                    }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 2
-                        color: Theme.accent
-                        visible: tab.current
-                    }
-                    TapHandler { onTapped: pages.currentIndex = tab.index }
-                }
-            }
-            Item { Layout.fillWidth: true }
+            anchors.verticalCenter: parent.verticalCenter
         }
     }
 
     StackLayout {
         id: pages
-        anchors.fill: parent
+        anchors.top: topBar.bottom
+        anchors.bottom: parent.bottom
+        anchors.left: sidebar.right
+        anchors.right: parent.right
 
-        WordsPage { onNotify: message => window.toast(message) }
         TestPage {}
+        WordsPage { onNotify: message => window.toast(message) }
     }
 
     Rectangle {
         id: toastBox
-        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.horizontalCenter: pages.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 80
-        width: Math.min(toastText.implicitWidth + 32, parent.width - 32)
+        width: Math.min(toastText.implicitWidth + 32, pages.width - 32)
         height: 38
         radius: 19
         color: Theme.text

@@ -8,6 +8,7 @@
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
+    app.setOrganizationName("senti-ime");
     app.setApplicationName("senti-ime-manager");
     app.setApplicationDisplayName(QStringLiteral("Senti 注音"));
     app.setWindowIcon(QIcon::fromTheme("senti-ime"));

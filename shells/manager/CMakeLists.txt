@@ -29,9 +29,9 @@ add_custom_target(ime_client_ffi_manager ALL
   USES_TERMINAL
   COMMENT "Building ime-client-ffi")
 
-qt_add_executable(senti-ime-manager src/main.cpp src/backend.cpp src/backend.h)
+qt_add_executable(senti-ime-manager src/main.cpp src/backend.cpp src/backend.h src/session.cpp src/session.h)
 add_dependencies(senti-ime-manager ime_client_ffi_manager)
-target_include_directories(senti-ime-manager PRIVATE "${REPO_ROOT}/shells/fcitx5/src")
+target_include_directories(senti-ime-manager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REPO_ROOT}/shells/fcitx5/src")
 target_compile_options(senti-ime-manager PRIVATE -Wall -Wextra)
 
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -42,7 +42,9 @@ qt_add_qml_module(senti-ime-manager
     qml/Main.qml
     qml/Theme.qml
     qml/Btn.qml
+    qml/ThemeToggle.qml
     qml/Field.qml
+    qml/ImeInput.qml
     qml/ConfirmDialog.qml
     qml/WordsPage.qml
     qml/TestPage.qml)

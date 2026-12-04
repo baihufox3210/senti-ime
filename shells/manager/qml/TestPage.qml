@@ -25,7 +25,7 @@ Item {
             Layout.margins: Theme.pad
             Layout.bottomMargin: 8
             Text {
-                text: "在下方輸入框打字，確認輸入法運作正常。訊息只存在這個視窗，關閉就消失。"
+                text: "在下方輸入框打字，試試輸入法的行為。訊息只存在這個視窗，關閉就消失。"
                 color: Theme.textDim
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -120,42 +120,19 @@ Item {
                 anchors.margins: Theme.pad
                 spacing: 8
 
-                Field {
+                ImeInput {
                     id: input
                     Layout.fillWidth: true
                     placeholderText: "輸入訊息，按 Enter 送出"
-                    inputMethodHints: skipRecord.checked ? Qt.ImhSensitiveData : Qt.ImhNone
                     onAccepted: root.send()
                     Component.onCompleted: forceActiveFocus()
                 }
-                CheckBox {
-                    id: skipRecord
-                    text: "測試時不記錄到輸入紀錄（同時會略過語言模型）"
-                    padding: 0
+                Text {
+                    Layout.fillWidth: true
+                    text: "固定使用 Senti 注音，會用語言模型輔助，但這裡的輸入不會寫入紀錄。"
+                    color: Theme.textDim
                     font.pixelSize: 12
-                    indicator: Rectangle {
-                        implicitWidth: 18
-                        implicitHeight: 18
-                        y: (skipRecord.height - height) / 2
-                        radius: 4
-                        color: skipRecord.checked ? Theme.accent : Theme.surface
-                        border.color: skipRecord.checked || skipRecord.visualFocus ? Theme.accent : Theme.border
-                        Text {
-                            anchors.centerIn: parent
-                            text: "✓"
-                            visible: skipRecord.checked
-                            color: Theme.accentText
-                            font.pixelSize: 12
-                            font.bold: true
-                        }
-                    }
-                    contentItem: Text {
-                        text: skipRecord.text
-                        font: skipRecord.font
-                        color: Theme.textDim
-                        leftPadding: skipRecord.indicator.width + 8
-                        verticalAlignment: Text.AlignVCenter
-                    }
+                    wrapMode: Text.Wrap
                 }
             }
         }
