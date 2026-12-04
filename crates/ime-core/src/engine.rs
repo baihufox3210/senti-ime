@@ -861,6 +861,7 @@ impl Engine {
                 auto: false,
             },
         );
+        s.cursor = range.end;
         s.cand = None;
         s.last_auto = None;
         let zhuyin = s.zhuyin_of(&c.raw);
@@ -2053,6 +2054,17 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_candidate_moves_cursor_past_the_word() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        named(&mut e, NamedKey::Left);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(e.composition(CTX), "你郝");
+        assert_eq!(e.ctxs[&CTX].cursor, e.ctxs[&CTX].raw.len());
+    }
+
+    #[test]
     fn candidate_window_follows_cursor_with_arrows() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
@@ -2102,6 +2114,7 @@ mod tests {
         named(&mut e, NamedKey::Down);
         press(&mut e, KeyEvent::char('3'));
         assert_eq!(segment_texts(&e), ["添氣"]);
+        named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Right);
         type_str(&mut e, "wu0 ");
         assert_eq!(e.composition(CTX), "添天氣");

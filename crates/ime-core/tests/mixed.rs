@@ -170,6 +170,7 @@ fn editing_one_char_keeps_the_word() {
     press(&mut e, KeyEvent::char('3'));
     assert_eq!(e.composition(CTX), "妳好");
 
+    named(&mut e, NamedKey::Home);
     named(&mut e, NamedKey::Right);
     type_str(&mut e, "e03");
     assert_eq!(e.composition(CTX), "妳感好");
