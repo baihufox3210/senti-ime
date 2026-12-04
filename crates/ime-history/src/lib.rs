@@ -193,6 +193,7 @@ impl Default for PrivacyPolicy {
                 "1password",
                 "gnome-keyring",
                 "seahorse",
+                "senti-ime-manager",
             ]
             .map(String::from)
             .to_vec(),
@@ -1494,6 +1495,14 @@ mod tests {
     }
 
     const ZY: &str = "ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ";
+
+    #[test]
+    fn the_manager_test_box_is_never_recorded() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        assert!(!r.record(&chosen("senti-ime-manager", "敢"), true).unwrap());
+        assert!(r.record(&chosen("kate", "敢"), true).unwrap());
+    }
 
     fn learn(text: &str) -> HistoryEvent {
         HistoryEvent::WordLearned {
