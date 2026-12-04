@@ -32,7 +32,7 @@ systemctl --user enable --now senti-ime-daemon
 
 ### 手動安裝
 
-需要：Rust（stable）、CMake、clang、fcitx5 開發檔、Python 3。
+需要：Rust（stable）、CMake、clang、fcitx5 開發檔、Qt 6.5 以上（Qt Quick Controls，僅個人詞庫管理視窗需要）、Python 3。
 
 ```sh
 cargo build --release --locked -p ime-daemon --features llama
@@ -41,6 +41,10 @@ sudo install -Dm755 target/release/senti-ime-daemon /usr/bin/senti-ime-daemon
 cmake -S shells/fcitx5 -B build/fcitx5 -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build/fcitx5
 sudo cmake --install build/fcitx5
+
+cmake -S shells/manager -B build/manager -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build/manager
+sudo cmake --install build/manager
 
 install -Dm644 dist/systemd/senti-ime-daemon.service ~/.config/systemd/user/senti-ime-daemon.service
 systemctl --user enable --now senti-ime-daemon
@@ -77,6 +81,18 @@ scripts/fetch_lexicon.sh
 | | | `Ctrl` `Shift` `` ` `` | ～ |
 
 組字區是空的時候直接送出標點，否則加進組字區，跟著整句一起送出。終端機裡的 `Ctrl` `[` 等同 Esc，所以會直接交給程式。fcitx5 的剪貼簿外掛預設使用 `Ctrl` `;`，要輸入「；」需要先在 fcitx5 設定裡更改它的觸發鍵。
+
+## 個人詞庫管理
+
+`senti-ime-manager` 是一個 Qt／QML 小視窗（自動跟隨系統的深色或淺色模式），透過 daemon 管理輸入法記住的內容：
+
+- **個人詞彙**：列出自動學到與手動新增的詞。「忘記」會從輸入紀錄中移除這個詞的所有痕跡（學詞、選字、詞組搭配），立即生效；「清除所有已學到的詞」保留選字頻率與詞組搭配；「清除全部輸入紀錄」則全部清空。
+- **新增詞彙**：輸入詞與注音（以空格分隔）；注音留空時，依詞庫自動填入每個字最常用的讀音。手動新增的詞不受 180 天保留期限影響，只能手動刪除。
+- **輸入測試**：視窗底部的輸入框就是普通的文字欄位，用來確認目前選用的輸入法運作正常；送出的訊息會顯示在上方，可以單獨刪除或一次清除，關閉視窗就會消失。預設會照常記錄輸入；勾選「測試時不記錄」會把輸入框標示為敏感欄位，此時輸入不會寫入紀錄，也不會送給語言模型。
+
+被「忘記」的詞如果之後又用同樣的方式選字組成，仍然會再次被自動學到。
+
+視窗需要 daemon 正在執行，且 daemon 沒有加上 `--no-history`。
 
 ## 設定
 
@@ -138,6 +154,7 @@ IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv cargo run -p ime-cli -- nbest 3
 | `ime-client-ffi` | 給輸入法外殼使用的 C ABI |
 | `ime-cli` | 命令列工具：解碼、列出候選、跑評估集 |
 | `shells/fcitx5` | fcitx5 外掛（C++） |
+| `shells/manager` | 個人詞庫管理與輸入測試視窗（Qt 6／QML） |
 
 ## 授權
 

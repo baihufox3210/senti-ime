@@ -5,7 +5,7 @@ pkgdesc='Chinese-English zhuyin input method for fcitx5 with an on-device langua
 arch=('x86_64')
 url='https://github.com/baihufox3210/senti-ime'
 license=('MIT OR Apache-2.0' 'LGPL-2.1-or-later' 'CC-BY-SA-4.0' 'Apache-2.0')
-depends=('fcitx5' 'gcc-libs' 'glibc')
+depends=('fcitx5' 'gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative')
 makedepends=('cargo' 'clang' 'cmake' 'python')
 options=('!lto' '!debug')
 install=senti-ime.install
@@ -32,6 +32,9 @@ build() {
   cmake -B "$srcdir/build-fcitx5" -S shells/fcitx5 \
     -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
   cmake --build "$srcdir/build-fcitx5"
+  cmake -B "$srcdir/build-manager" -S shells/manager \
+    -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$srcdir/build-manager"
   python3 -I scripts/convert_chewing.py \
     "$srcdir/tsi-$_chewing.csv" "$srcdir/word-$_chewing.csv" >"$srcdir/lexicon.tsv"
   python3 -I scripts/convert_english.py "$srcdir/en_50k-${_freqwords:0:7}.txt" >"$srcdir/english.txt"
@@ -47,6 +50,7 @@ package() {
   cd "$_root"
   install -Dm755 "$srcdir/target/release/senti-ime-daemon" "$pkgdir/usr/bin/senti-ime-daemon"
   DESTDIR="$pkgdir" cmake --install "$srcdir/build-fcitx5"
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build-manager"
   install -Dm644 dist/systemd/senti-ime-daemon.service \
     "$pkgdir/usr/lib/systemd/user/senti-ime-daemon.service"
   install -Dm644 "$srcdir/lexicon.tsv" "$pkgdir/usr/share/senti-ime/lexicon.tsv"

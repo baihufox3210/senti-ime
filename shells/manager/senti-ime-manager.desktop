@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Senti 注音 個人詞庫
+Name[en]=Senti Zhuyin Personal Dictionary
+Comment=管理自動學到的詞、新增詞彙與測試輸入法
+Exec=senti-ime-manager
+Icon=senti-ime
+Terminal=false
+Categories=Utility;Settings;

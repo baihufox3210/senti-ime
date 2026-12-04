@@ -1,0 +1,25 @@
+#include <QGuiApplication>
+#include <QIcon>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+
+#include "backend.h"
+
+int main(int argc, char *argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setApplicationName("senti-ime-manager");
+    app.setApplicationDisplayName(QStringLiteral("Senti 注音"));
+    app.setWindowIcon(QIcon::fromTheme("senti-ime"));
+    QQuickStyle::setStyle("Basic");
+
+    const QByteArray endpoint = qgetenv("SENTI_IME_ENDPOINT");
+    Backend backend(endpoint.isEmpty() ? nullptr : endpoint.constData());
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty("backend", &backend);
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
+                     [] { QCoreApplication::exit(1); }, Qt::QueuedConnection);
+    engine.loadFromModule("SentiManager", "Main");
+    backend.refresh();
+    return app.exec();
+}

@@ -37,3 +37,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y cmake libfcitx5core-dev
       - run: cmake -S shells/fcitx5 -B build/fcitx5 -DRUST_PROFILE=release
       - run: cmake --build build/fcitx5
+
+  manager:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y cmake qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools
+      - run: cmake -S shells/manager -B build/manager -DRUST_PROFILE=release
+      - run: cmake --build build/manager
