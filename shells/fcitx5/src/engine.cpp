@@ -274,6 +274,7 @@ void SentiImeEngine::onAction(void *user, const ImeAction *a) {
         } else {
             auto list = std::make_unique<fcitx::CommonCandidateList>();
             list->setPageSize(kPageSize);
+            list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
             list->setLabels({"1. ", "2. ", "3. ", "4. ", "5. ", "6. ", "7. ", "8. ", "9. "});
             int n = static_cast<int>(std::min<size_t>(self->cands_.size(), kPageSize));
             for (int i = 0; i < n; ++i) {
