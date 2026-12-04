@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const SECS_PER_DAY: u64 = 86_400;
+const MANUAL_PROGRAM: &str = "manual";
+const MANUAL_WEIGHT: u32 = 5;
 
 pub const KEY_LEN: usize = 32;
 pub type Key = [u8; KEY_LEN];
@@ -67,6 +69,10 @@ pub enum HistoryEvent {
         zhuyin: String,
         text: String,
     },
+    WordAdded {
+        zhuyin: String,
+        text: String,
+    },
 }
 
 impl HistoryEvent {
@@ -77,12 +83,18 @@ impl HistoryEvent {
             | HistoryEvent::LangToggled { program, .. }
             | HistoryEvent::AutoCorrectionReverted { program, .. }
             | HistoryEvent::WordLearned { program, .. } => program,
+            HistoryEvent::WordAdded { .. } => MANUAL_PROGRAM,
         }
+    }
+
+    fn is_manual(&self) -> bool {
+        matches!(self, HistoryEvent::WordAdded { .. })
     }
 
     fn encode(&self, ts: u64) -> String {
         let joined;
         let empty = String::new();
+        let manual = MANUAL_PROGRAM.to_string();
         let (kind, program, a, b) = match self {
             HistoryEvent::Committed { program, words } => {
                 joined = words.join("\n");
@@ -110,6 +122,7 @@ impl HistoryEvent {
                 zhuyin,
                 text,
             } => ("learn", program, zhuyin, text.as_str()),
+            HistoryEvent::WordAdded { zhuyin, text } => ("add", &manual, zhuyin, text.as_str()),
         };
         format!("{ts}\t{kind}\t{}\t{}\t{}", esc(program), esc(a), esc(b))
     }
@@ -156,6 +169,7 @@ impl HistoryEvent {
                 zhuyin: a,
                 text: b,
             },
+            "add" => HistoryEvent::WordAdded { zhuyin: a, text: b },
             _ => return None,
         };
         Some((ts, ev))
@@ -205,6 +219,16 @@ pub trait HistoryStore: Send {
     fn wipe(&mut self) -> io::Result<()>;
     fn prune(&mut self, retention_days: u32) -> io::Result<()>;
     fn verify(&self) -> io::Result<Integrity>;
+    fn transform(&mut self, f: &mut dyn FnMut(HistoryEvent) -> Vec<HistoryEvent>)
+    -> io::Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UserWord {
+    pub zhuyin: String,
+    pub text: String,
+    pub count: u32,
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -228,6 +252,7 @@ struct Counts {
     committed: HashMap<String, u32>,
     pairs: HashMap<(String, String), u32>,
     learned: HashMap<(String, String), u32>,
+    manual: HashSet<(String, String)>,
 }
 
 impl Counts {
@@ -243,6 +268,9 @@ impl Counts {
                     .learned
                     .entry((zhuyin.clone(), text.clone()))
                     .or_default() += 1;
+            }
+            HistoryEvent::WordAdded { zhuyin, text } if !zhuyin.is_empty() && !text.is_empty() => {
+                self.manual.insert((zhuyin.clone(), text.clone()));
             }
             HistoryEvent::Committed { words, .. } => {
                 for w in words.iter().filter(|w| !w.is_empty()) {
@@ -341,15 +369,64 @@ impl Recorder {
             .collect())
     }
 
-    pub fn learned_words(&mut self) -> io::Result<Vec<(String, String, u32)>> {
-        let mut out: Vec<(String, String, u32)> = self
-            .counts()?
-            .learned
-            .iter()
-            .map(|((z, t), &n)| (z.clone(), t.clone(), n))
+    pub fn user_words(&mut self) -> io::Result<Vec<UserWord>> {
+        let c = self.counts()?;
+        let mut merged: HashMap<(String, String), (u32, bool)> = HashMap::new();
+        for (key, &n) in &c.learned {
+            merged.entry(key.clone()).or_default().0 += n;
+        }
+        for key in &c.manual {
+            let e = merged.entry(key.clone()).or_default();
+            e.0 = e.0.max(MANUAL_WEIGHT);
+            e.1 = true;
+        }
+        let mut out: Vec<UserWord> = merged
+            .into_iter()
+            .map(|((zhuyin, text), (count, manual))| UserWord {
+                zhuyin,
+                text,
+                count,
+                manual,
+            })
             .collect();
         out.sort();
         Ok(out)
+    }
+
+    pub fn learned_words(&mut self) -> io::Result<Vec<(String, String, u32)>> {
+        Ok(self
+            .user_words()?
+            .into_iter()
+            .map(|w| (w.zhuyin, w.text, w.count))
+            .collect())
+    }
+
+    pub fn add_word(&mut self, zhuyin: &str, text: &str) -> io::Result<()> {
+        if zhuyin.is_empty() || text.is_empty() {
+            return Err(invalid("詞與注音都不可為空"));
+        }
+        let ev = HistoryEvent::WordAdded {
+            zhuyin: zhuyin.to_string(),
+            text: text.to_string(),
+        };
+        self.store.append(&ev)?;
+        if let Some(c) = &mut self.counts {
+            c.add(&ev);
+        }
+        Ok(())
+    }
+
+    pub fn forget_word(&mut self, text: &str) -> io::Result<()> {
+        self.counts = None;
+        self.store.transform(&mut |ev| scrub(ev, |t| t == text))
+    }
+
+    pub fn forget_learned(&mut self) -> io::Result<()> {
+        self.counts = None;
+        self.store.transform(&mut |ev| match ev {
+            HistoryEvent::WordLearned { .. } | HistoryEvent::WordAdded { .. } => Vec::new(),
+            other => vec![other],
+        })
     }
 
     pub fn wipe(&mut self) -> io::Result<()> {
@@ -365,6 +442,41 @@ impl Recorder {
 
     pub fn verify(&self) -> io::Result<Integrity> {
         self.store.verify()
+    }
+}
+
+fn scrub(ev: HistoryEvent, hit: impl Fn(&str) -> bool) -> Vec<HistoryEvent> {
+    match ev {
+        HistoryEvent::CandidateChosen { chosen, .. } if hit(&chosen) => Vec::new(),
+        HistoryEvent::WordLearned { text, .. } | HistoryEvent::WordAdded { text, .. }
+            if hit(&text) =>
+        {
+            Vec::new()
+        }
+        HistoryEvent::Committed { program, words } if words.iter().any(|w| hit(w)) => {
+            let mut out = Vec::new();
+            let mut run: Vec<String> = Vec::new();
+            for w in words {
+                if hit(&w) {
+                    if !run.is_empty() {
+                        out.push(HistoryEvent::Committed {
+                            program: program.clone(),
+                            words: std::mem::take(&mut run),
+                        });
+                    }
+                } else {
+                    run.push(w);
+                }
+            }
+            if !run.is_empty() {
+                out.push(HistoryEvent::Committed {
+                    program,
+                    words: run,
+                });
+            }
+            out
+        }
+        other => vec![other],
     }
 }
 
@@ -751,7 +863,14 @@ impl FileStore {
         let per_record = (self.known_len / records).max(1);
         let keep = usize::try_from(self.limit / 2 / per_record).unwrap_or(usize::MAX);
         let skip = scan.events.len().saturating_sub(keep);
-        self.rewrite(scan.events.into_iter().skip(skip).collect())
+        self.rewrite(
+            scan.events
+                .into_iter()
+                .enumerate()
+                .filter(|(i, (_, ev))| *i >= skip || ev.is_manual())
+                .map(|(_, e)| e)
+                .collect(),
+        )
     }
 
     fn rewrite(&mut self, events: Vec<(u64, HistoryEvent)>) -> io::Result<()> {
@@ -828,13 +947,28 @@ impl HistoryStore for FileStore {
             .map(|s| s.events)
             .unwrap_or_default()
             .into_iter()
-            .filter(|(ts, _)| *ts >= cutoff)
+            .filter(|(ts, ev)| *ts >= cutoff || ev.is_manual())
             .collect();
         self.rewrite(keep)
     }
 
     fn verify(&self) -> io::Result<Integrity> {
         Ok(self.scan()?.map(|s| s.integrity).unwrap_or_default())
+    }
+
+    fn transform(
+        &mut self,
+        f: &mut dyn FnMut(HistoryEvent) -> Vec<HistoryEvent>,
+    ) -> io::Result<()> {
+        let _lock = lock(&self.path)?;
+        let kept = self
+            .scan()?
+            .map(|s| s.events)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(ts, ev)| f(ev).into_iter().map(move |e| (ts, e)))
+            .collect();
+        self.rewrite(kept)
     }
 }
 
@@ -1357,5 +1491,163 @@ mod tests {
             HistoryEvent::decode(&learn("王小明").encode(7)),
             Some((7, learn("王小明")))
         );
+    }
+
+    const ZY: &str = "ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ";
+
+    fn learn(text: &str) -> HistoryEvent {
+        HistoryEvent::WordLearned {
+            program: "kate".into(),
+            zhuyin: ZY.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn forgetting_a_word_removes_every_trace_of_it() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&learn("王小名"), true).unwrap();
+        r.record(&learn("王小明"), true).unwrap();
+        r.record(&chosen("kate", "王小名"), true).unwrap();
+        r.forget_word("王小名").unwrap();
+        let words = r.user_words().unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "王小明");
+        assert!(!r.word_weights().unwrap().contains_key("王小名"));
+        let again = recorder(&dir).user_words().unwrap();
+        assert_eq!(again, words);
+    }
+
+    #[test]
+    fn forgetting_a_word_splits_commits_without_inventing_pairs() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&committed(&["甲", "壞", "乙", "丙"]), true)
+            .unwrap();
+        r.forget_word("壞").unwrap();
+        let pairs = r.bigram_boost(1.0).unwrap();
+        assert!(pairs.contains_key(&("乙".to_string(), "丙".to_string())));
+        assert!(!pairs.contains_key(&("甲".to_string(), "乙".to_string())));
+        assert!(!pairs.keys().any(|(a, b)| a == "壞" || b == "壞"));
+        let weights = r.word_weights().unwrap();
+        assert!(weights.contains_key("甲") && !weights.contains_key("壞"));
+    }
+
+    #[test]
+    fn forgetting_unknown_text_changes_nothing() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&learn("王小明"), true).unwrap();
+        r.record(&committed(&["甲", "乙"]), true).unwrap();
+        let before = kinds(&open(&dir));
+        r.forget_word("沒有").unwrap();
+        assert_eq!(kinds(&open(&dir)), before);
+    }
+
+    #[test]
+    fn added_words_are_listed_and_marked_manual() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.add_word(ZY, "王小明").unwrap();
+        r.add_word("ㄌㄧˇ ㄏㄨㄚˋ", "李華").unwrap();
+        let words = r.user_words().unwrap();
+        assert!(words.iter().all(|w| w.manual && w.count >= MANUAL_WEIGHT));
+        assert_eq!(words.len(), 2);
+        assert!(r.learned_words().unwrap().iter().any(|w| w.1 == "李華"));
+        assert_eq!(recorder(&dir).user_words().unwrap(), words);
+    }
+
+    #[test]
+    fn added_words_survive_pruning_but_old_learned_words_do_not() {
+        let dir = TempDir::new();
+        let mut store = open(&dir);
+        let old = now() - 400 * SECS_PER_DAY;
+        store
+            .rewrite(vec![
+                (old, learn("王小名")),
+                (
+                    old,
+                    HistoryEvent::WordAdded {
+                        zhuyin: ZY.into(),
+                        text: "王小明".into(),
+                    },
+                ),
+            ])
+            .unwrap();
+        store.prune(180).unwrap();
+        let words = recorder(&dir).user_words().unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "王小明");
+    }
+
+    #[test]
+    fn adding_a_learned_word_marks_it_manual_and_keeps_the_count() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&learn("王小明"), true).unwrap();
+        r.add_word(ZY, "王小明").unwrap();
+        let words = r.user_words().unwrap();
+        assert_eq!(words.len(), 1);
+        assert!(words[0].manual);
+        assert!(r.add_word("", "x").is_err());
+        assert!(r.add_word(ZY, "").is_err());
+    }
+
+    #[test]
+    fn forgetting_a_manual_word_removes_it_for_good() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.add_word(ZY, "王小明").unwrap();
+        r.forget_word("王小明").unwrap();
+        assert!(r.user_words().unwrap().is_empty());
+        assert!(recorder(&dir).user_words().unwrap().is_empty());
+    }
+
+    #[test]
+    fn forgetting_all_learned_words_keeps_the_rest_of_the_history() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&learn("王小明"), true).unwrap();
+        r.add_word("ㄌㄧˇ ㄏㄨㄚˋ", "李華").unwrap();
+        r.record(&chosen("kate", "甘"), true).unwrap();
+        r.record(&committed(&["甲", "乙"]), true).unwrap();
+        r.forget_learned().unwrap();
+        assert!(r.user_words().unwrap().is_empty());
+        assert!(r.word_weights().unwrap().contains_key("甘"));
+        assert_eq!(r.bigram_boost(1.0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manual_words_are_kept_when_the_file_is_compacted() {
+        let dir = TempDir::new();
+        let mut store = open(&dir);
+        store.set_size_limit(MIN_FILE_BYTES);
+        store
+            .append(&HistoryEvent::WordAdded {
+                zhuyin: ZY.into(),
+                text: "王小明".into(),
+            })
+            .unwrap();
+        for i in 0..200 {
+            store.append(&chosen("kate", &format!("字{i}"))).unwrap();
+        }
+        let manual = store
+            .events()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, e)| e.is_manual())
+            .count();
+        assert_eq!(manual, 1);
+        assert!(store.events().unwrap().len() < 200);
+    }
+
+    #[test]
+    fn word_added_events_round_trip() {
+        let ev = HistoryEvent::WordAdded {
+            zhuyin: ZY.into(),
+            text: "王小明".into(),
+        };
+        assert_eq!(HistoryEvent::decode(&ev.encode(9)), Some((9, ev)));
     }
 }

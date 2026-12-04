@@ -224,6 +224,28 @@ impl MemLexicon {
         self.map.values().map(Vec::len).sum()
     }
 
+    pub fn readings(&self, text: &str) -> Option<Vec<Syllable>> {
+        let wanted: HashSet<char> = text.chars().collect();
+        let mut best: HashMap<char, (f32, Syllable)> = HashMap::new();
+        for (key, entries) in self.map.iter() {
+            let [syl] = **key else {
+                continue;
+            };
+            for e in entries {
+                let mut cs = e.text.chars();
+                let (Some(c), None) = (cs.next(), cs.next()) else {
+                    continue;
+                };
+                if wanted.contains(&c) && best.get(&c).is_none_or(|(cost, _)| e.cost < *cost) {
+                    best.insert(c, (e.cost, syl));
+                }
+            }
+        }
+        text.chars()
+            .map(|c| best.get(&c).map(|(_, syl)| *syl))
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -807,6 +829,16 @@ mod tests {
             vec!["王曉明"]
         );
         assert!(Arc::ptr_eq(&base.map, &lex.map));
+    }
+
+    #[test]
+    fn readings_pick_the_most_frequent_reading_of_each_character() {
+        let lex = MemLexicon::from_tsv("行\tㄒㄧㄥˊ\t90\n行\tㄏㄤˊ\t10\n王\tㄨㄤˊ\t5\n").unwrap();
+        let got = lex.readings("王行").unwrap();
+        let text: Vec<String> = got.iter().map(ToString::to_string).collect();
+        assert_eq!(text, ["ㄨㄤˊ", "ㄒㄧㄥˊ"]);
+        assert_eq!(lex.readings("王?"), None);
+        assert_eq!(lex.readings(""), Some(Vec::new()));
     }
 
     #[test]

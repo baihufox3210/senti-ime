@@ -1,7 +1,9 @@
 #![allow(clippy::missing_safety_doc)]
 
 use ime_platform::{paths, transport};
-use ime_protocol::{Action, CtxId, Frame, FrameBuf, KeyEvent, NamedKey, ShellMsg};
+use ime_protocol::{
+    Action, AdminReply, AdminReq, CtxId, Frame, FrameBuf, KeyEvent, NamedKey, ShellMsg, WordInfo,
+};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{self, Read, Write};
@@ -10,6 +12,7 @@ use std::time::{Duration, Instant};
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_PENDING: usize = 64;
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const IME_ACT_COMMIT: u32 = 1;
 pub const IME_ACT_PREEDIT_BEGIN: u32 = 2;
@@ -28,6 +31,14 @@ pub struct ImeAction {
 }
 
 pub type ImeActionFn = extern "C" fn(user: *mut c_void, action: *const ImeAction);
+
+pub type ImeWordFn = extern "C" fn(
+    user: *mut c_void,
+    zhuyin: *const c_char,
+    text: *const c_char,
+    count: u32,
+    manual: c_int,
+);
 
 #[derive(Debug, Clone)]
 struct Focus {
@@ -53,6 +64,9 @@ pub struct ImeClient {
     last_attempt: Option<Instant>,
     reconnect_interval: Duration,
     timeout: Duration,
+    admin_timeout: Duration,
+    admin_reply: Option<(u32, AdminReply)>,
+    last_error: CString,
 }
 
 impl ImeClient {
@@ -68,6 +82,9 @@ impl ImeClient {
             last_attempt: None,
             reconnect_interval: RECONNECT_INTERVAL,
             timeout: REQUEST_TIMEOUT,
+            admin_timeout: ADMIN_TIMEOUT,
+            admin_reply: None,
+            last_error: CString::default(),
         }
     }
 
@@ -146,7 +163,8 @@ impl ImeClient {
                 Frame::Push { ctx, actions } => {
                     self.queue.extend(actions.into_iter().map(|a| (ctx, a)));
                 }
-                Frame::Request { .. } => {}
+                Frame::AdminReply { id, reply } => self.admin_reply = Some((id, reply)),
+                Frame::Request { .. } | Frame::Admin { .. } => {}
             }
         }
         Ok(found)
@@ -184,6 +202,51 @@ impl ImeClient {
                 Err(_) => {
                     self.disconnect();
                     return None;
+                }
+            }
+        }
+    }
+
+    pub fn admin(&mut self, req: AdminReq) -> Result<AdminReply, String> {
+        self.last_attempt = None;
+        if !self.connect(None) {
+            return Err("無法連線到輸入法服務，請確認 senti-ime-daemon 已啟動".to_string());
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.admin_reply = None;
+        let frame = Frame::Admin { id, req }
+            .encode()
+            .map_err(|e| e.to_string())?;
+        let write = self.stream.as_mut().map(|s| s.write_all(&frame));
+        if !matches!(write, Some(Ok(()))) {
+            self.disconnect();
+            return Err("寫入輸入法服務失敗".to_string());
+        }
+        let deadline = Instant::now() + self.admin_timeout;
+        loop {
+            if let Some((got, reply)) = self.admin_reply.take()
+                && got == id
+            {
+                return Ok(reply);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("輸入法服務沒有回應".to_string());
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                return Err("與輸入法服務的連線中斷".to_string());
+            };
+            if stream.set_read_timeout(Some(left)).is_err() {
+                self.disconnect();
+                return Err("與輸入法服務的連線中斷".to_string());
+            }
+            match self.pump(None) {
+                Ok(_) => {}
+                Err(e) if is_timeout(&e) => return Err("輸入法服務沒有回應".to_string()),
+                Err(_) => {
+                    self.disconnect();
+                    return Err("與輸入法服務的連線中斷".to_string());
                 }
             }
         }
@@ -363,6 +426,89 @@ pub unsafe extern "C" fn ime_key(
         mods,
     };
     send(c, ctx, ShellMsg::Key { ctx, key })
+}
+
+fn admin_done(c: *mut ImeClient, req: AdminReq) -> c_int {
+    let Some(c) = (unsafe { client(c) }) else {
+        return 0;
+    };
+    let result = match c.admin(req) {
+        Ok(AdminReply::Done) => return 1,
+        Ok(AdminReply::Error(msg)) | Err(msg) => msg,
+        Ok(AdminReply::Words { .. }) => "輸入法服務回應了非預期的內容".to_string(),
+    };
+    c.last_error = CString::new(result.replace('\0', "")).unwrap_or_default();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_error(c: *mut ImeClient) -> *const c_char {
+    match unsafe { client(c) } {
+        Some(c) => c.last_error.as_ptr(),
+        None => c"".as_ptr(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_list(
+    c: *mut ImeClient,
+    f: ImeWordFn,
+    user: *mut c_void,
+    total: *mut u32,
+) -> c_int {
+    let Some(c) = (unsafe { client(c) }) else {
+        return 0;
+    };
+    let msg = match c.admin(AdminReq::ListWords) {
+        Ok(AdminReply::Words { total: n, words }) => {
+            if let Some(t) = unsafe { total.as_mut() } {
+                *t = n;
+            }
+            for WordInfo {
+                zhuyin,
+                text,
+                count,
+                manual,
+            } in words
+            {
+                let z = CString::new(zhuyin.replace('\0', "")).unwrap_or_default();
+                let t = CString::new(text.replace('\0', "")).unwrap_or_default();
+                f(user, z.as_ptr(), t.as_ptr(), count, c_int::from(manual));
+            }
+            return 1;
+        }
+        Ok(AdminReply::Error(msg)) | Err(msg) => msg,
+        Ok(AdminReply::Done) => "輸入法服務回應了非預期的內容".to_string(),
+    };
+    c.last_error = CString::new(msg.replace('\0', "")).unwrap_or_default();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_forget(c: *mut ImeClient, text: *const c_char) -> c_int {
+    let text = unsafe { self::text(text) };
+    admin_done(c, AdminReq::ForgetWord { text })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_add(
+    c: *mut ImeClient,
+    zhuyin: *const c_char,
+    text: *const c_char,
+) -> c_int {
+    let zhuyin = unsafe { self::text(zhuyin) };
+    let text = unsafe { self::text(text) };
+    admin_done(c, AdminReq::AddWord { zhuyin, text })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_forget_learned(c: *mut ImeClient) -> c_int {
+    admin_done(c, AdminReq::ForgetLearned)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_clear_history(c: *mut ImeClient) -> c_int {
+    admin_done(c, AdminReq::ClearHistory)
 }
 
 #[unsafe(no_mangle)]
@@ -722,5 +868,186 @@ mod tests {
         let got: Vec<ShellMsg> = rx.iter().take(2).map(|(_, m)| m).collect();
         assert!(matches!(got[0], ShellMsg::FocusIn { ctx: 4, .. }));
         assert_eq!(got[1], key(4, 'a'));
+    }
+
+    fn admin_server(
+        endpoint: &str,
+        mut answer: impl FnMut(AdminReq) -> Vec<Frame> + Send + 'static,
+    ) -> mpsc::Receiver<AdminReq> {
+        let listener = transport::bind(endpoint).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            while let Ok(Frame::Admin { id, req }) = read_frame(&mut s) {
+                tx.send(req.clone()).ok();
+                for f in answer(req) {
+                    let f = match f {
+                        Frame::AdminReply { reply, .. } => Frame::AdminReply { id, reply },
+                        other => other,
+                    };
+                    write_frame(&mut s, &f).ok();
+                }
+            }
+        });
+        rx
+    }
+
+    fn done() -> Frame {
+        Frame::AdminReply {
+            id: 0,
+            reply: AdminReply::Done,
+        }
+    }
+
+    #[test]
+    fn admin_requests_round_trip_and_report_errors() {
+        let d = Dir::new();
+        let ep = d.endpoint();
+        let seen = admin_server(&ep, |req| match req {
+            AdminReq::AddWord { .. } => vec![Frame::AdminReply {
+                id: 0,
+                reply: AdminReply::Error("注音無效".into()),
+            }],
+            AdminReq::ListWords => vec![Frame::AdminReply {
+                id: 0,
+                reply: AdminReply::Words {
+                    total: 1,
+                    words: vec![WordInfo {
+                        zhuyin: "ㄋㄧˇ ㄏㄠˇ".into(),
+                        text: "妳好".into(),
+                        count: 5,
+                        manual: true,
+                    }],
+                },
+            }],
+            _ => vec![done()],
+        });
+        let mut c = client_for(&ep);
+        assert_eq!(
+            c.admin(AdminReq::ForgetWord { text: "甲".into() }),
+            Ok(AdminReply::Done)
+        );
+        assert_eq!(
+            seen.recv().unwrap(),
+            AdminReq::ForgetWord { text: "甲".into() }
+        );
+        assert_eq!(
+            c.admin(AdminReq::AddWord {
+                zhuyin: "x".into(),
+                text: "y".into()
+            }),
+            Ok(AdminReply::Error("注音無效".into()))
+        );
+        let Ok(AdminReply::Words { total, words }) = c.admin(AdminReq::ListWords) else {
+            panic!("預期詞表");
+        };
+        assert_eq!((total, words.len()), (1, 1));
+    }
+
+    #[test]
+    fn admin_ignores_pushes_that_arrive_before_the_reply() {
+        let d = Dir::new();
+        let ep = d.endpoint();
+        admin_server(&ep, |_| {
+            vec![
+                Frame::Push {
+                    ctx: 3,
+                    actions: vec![Action::Commit("x".into())],
+                },
+                done(),
+            ]
+        });
+        let mut c = client_for(&ep);
+        assert_eq!(c.admin(AdminReq::ClearHistory), Ok(AdminReply::Done));
+        assert_eq!(c.take_actions(), vec![(3, Action::Commit("x".into()))]);
+    }
+
+    #[test]
+    fn admin_reports_a_missing_daemon() {
+        let d = Dir::new();
+        let mut c = client_for(&d.endpoint());
+        assert!(c.admin(AdminReq::ListWords).is_err());
+    }
+
+    #[test]
+    fn admin_times_out_when_the_daemon_stays_silent() {
+        let d = Dir::new();
+        let ep = d.endpoint();
+        admin_server(&ep, |_| Vec::new());
+        let mut c = client_for(&ep);
+        c.admin_timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        assert!(c.admin(AdminReq::ListWords).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    extern "C" fn collect_word(
+        user: *mut c_void,
+        zhuyin: *const c_char,
+        text: *const c_char,
+        count: u32,
+        manual: c_int,
+    ) {
+        let out = unsafe { &mut *(user as *mut Vec<(String, String, u32, bool)>) };
+        out.push((
+            unsafe { self::text(zhuyin) },
+            unsafe { self::text(text) },
+            count,
+            manual != 0,
+        ));
+    }
+
+    #[test]
+    fn c_api_lists_words_and_exposes_the_last_error() {
+        let d = Dir::new();
+        let ep = d.endpoint();
+        admin_server(&ep, |req| match req {
+            AdminReq::ListWords => vec![Frame::AdminReply {
+                id: 0,
+                reply: AdminReply::Words {
+                    total: 7,
+                    words: vec![WordInfo {
+                        zhuyin: "ㄌㄧˇ".into(),
+                        text: "李".into(),
+                        count: 2,
+                        manual: false,
+                    }],
+                },
+            }],
+            AdminReq::ClearHistory => vec![Frame::AdminReply {
+                id: 0,
+                reply: AdminReply::Error("輸入紀錄已停用".into()),
+            }],
+            _ => vec![done()],
+        });
+        let ep_c = CString::new(ep).unwrap();
+        unsafe {
+            let c = ime_client_new(ep_c.as_ptr());
+            let mut got: Vec<(String, String, u32, bool)> = Vec::new();
+            let mut total = 0u32;
+            assert_eq!(
+                ime_admin_list(
+                    c,
+                    collect_word,
+                    (&mut got as *mut Vec<_>).cast(),
+                    &mut total
+                ),
+                1
+            );
+            assert_eq!(total, 7);
+            assert_eq!(got, vec![("ㄌㄧˇ".to_string(), "李".to_string(), 2, false)]);
+            assert_eq!(ime_admin_clear_history(c), 0);
+            assert_eq!(
+                CStr::from_ptr(ime_admin_error(c)).to_str().unwrap(),
+                "輸入紀錄已停用"
+            );
+            let text = CString::new("李").unwrap();
+            assert_eq!(ime_admin_forget(c, text.as_ptr()), 1);
+            assert_eq!(ime_admin_forget_learned(c), 1);
+            ime_client_free(c);
+        }
+        assert_eq!(unsafe { ime_admin_forget_learned(std::ptr::null_mut()) }, 0);
     }
 }

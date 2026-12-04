@@ -1,11 +1,14 @@
 use ime_core::llm::LlmResult;
+use ime_core::syllable::{Syllable, Tone};
 use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon};
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
 use ime_platform::{FileKeyStore, Key, KeyStore, SystemKeyStore, harden_process, paths, transport};
 use ime_predictor::{
     LanguageModel, NullModel, Predictor, PredictorConfig, PredictorHandle, PredictorWorker,
 };
-use ime_protocol::{CtxId, Frame, ShellMsg, read_frame, write_frame};
+use ime_protocol::{
+    AdminReply, AdminReq, CtxId, Frame, MAX_WORDS, ShellMsg, WordInfo, read_frame, write_frame,
+};
 use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -26,6 +29,8 @@ const REFRESH_EVERY: u32 = 20;
 const MAX_CONNECTIONS: usize = 32;
 const PRUNE_CHECK: Duration = Duration::from_secs(600);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
+const WORD_MAX_CHARS: usize = 6;
 const HISTORY_FILE: &str = "history.log";
 const HISTORY_KEY: &str = "history";
 #[cfg(feature = "llama")]
@@ -275,7 +280,95 @@ struct Shared {
     routes: Mutex<HashMap<CtxId, Route>>,
     next_ctx: AtomicU64,
     predictor: PredictorHandle,
-    history: Option<Sender<Effect>>,
+    history: Option<Sender<HistoryMsg>>,
+}
+
+enum HistoryMsg {
+    Effect(Effect),
+    Admin(AdminReq, Sender<AdminReply>),
+}
+
+fn normalize_word(base: &MemLexicon, zhuyin: &str, text: &str) -> Result<(String, String), String> {
+    let text = text.trim();
+    let n = text.chars().count();
+    if n == 0 || n > WORD_MAX_CHARS {
+        return Err(format!("詞必須是 1 到 {WORD_MAX_CHARS} 個字"));
+    }
+    if text.chars().any(|c| c.is_ascii() || c.is_whitespace()) {
+        return Err("詞只能包含中文字".to_string());
+    }
+    let syls: Vec<Syllable> = if zhuyin.trim().is_empty() {
+        base.readings(text)
+            .ok_or_else(|| "詞庫裡找不到其中某個字的讀音，請自行填寫注音".to_string())?
+    } else {
+        zhuyin
+            .split_whitespace()
+            .map(|s| {
+                Syllable::parse(s)
+                    .filter(Syllable::is_valid)
+                    .map(|y| {
+                        if y.is_pending() {
+                            y.with_tone(Tone::T1)
+                        } else {
+                            y
+                        }
+                    })
+                    .ok_or_else(|| format!("注音「{s}」無效"))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    if syls.len() != n {
+        return Err(format!("注音有 {} 個音節，但詞有 {n} 個字", syls.len()));
+    }
+    let zhuyin: Vec<String> = syls.iter().map(ToString::to_string).collect();
+    Ok((zhuyin.join(" "), text.to_string()))
+}
+
+fn admin(base: &MemLexicon, rec: &mut Recorder, req: AdminReq) -> (AdminReply, bool) {
+    let done = |r: io::Result<()>| match r {
+        Ok(()) => (AdminReply::Done, true),
+        Err(e) => (AdminReply::Error(e.to_string()), false),
+    };
+    match req {
+        AdminReq::ListWords => match rec.user_words() {
+            Ok(mut words) => {
+                words.sort_by(|a, b| b.manual.cmp(&a.manual).then(b.count.cmp(&a.count)));
+                let total = words.len() as u32;
+                let words = words
+                    .into_iter()
+                    .take(MAX_WORDS)
+                    .map(|w| WordInfo {
+                        zhuyin: w.zhuyin,
+                        text: w.text,
+                        count: w.count,
+                        manual: w.manual,
+                    })
+                    .collect();
+                (AdminReply::Words { total, words }, false)
+            }
+            Err(e) => (AdminReply::Error(e.to_string()), false),
+        },
+        AdminReq::ForgetWord { text } => done(rec.forget_word(text.trim())),
+        AdminReq::AddWord { zhuyin, text } => match normalize_word(base, &zhuyin, &text) {
+            Ok((zhuyin, text)) => done(rec.add_word(&zhuyin, &text)),
+            Err(msg) => (AdminReply::Error(msg), false),
+        },
+        AdminReq::ForgetLearned => done(rec.forget_learned()),
+        AdminReq::ClearHistory => done(rec.wipe()),
+    }
+}
+
+fn ask_history(shared: &Shared, req: AdminReq) -> AdminReply {
+    let Some(tx) = &shared.history else {
+        return AdminReply::Error("輸入紀錄已停用".to_string());
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send(HistoryMsg::Admin(req, reply_tx)).is_err() {
+        return AdminReply::Error("輸入紀錄無法使用".to_string());
+    }
+    reply_rx
+        .recv_timeout(ADMIN_TIMEOUT)
+        .unwrap_or_else(|_| AdminReply::Error("輸入紀錄沒有回應".to_string()))
 }
 
 fn to_event(eff: Effect) -> Option<(HistoryEvent, bool)> {
@@ -346,7 +439,7 @@ fn dispatch(shared: &Shared, effects: Vec<Effect>) {
             Effect::Llm(job) => shared.predictor.submit(job),
             other => {
                 if let Some(tx) = &shared.history {
-                    tx.send(other).ok();
+                    tx.send(HistoryMsg::Effect(other)).ok();
                 }
             }
         }
@@ -360,8 +453,14 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
     let mut ids: HashMap<CtxId, CtxId> = HashMap::new();
     let result = (|| -> io::Result<()> {
         loop {
-            let Frame::Request { id, mut msg } = read_frame(&mut reader)? else {
-                continue;
+            let (id, mut msg) = match read_frame(&mut reader)? {
+                Frame::Request { id, msg } => (id, msg),
+                Frame::Admin { id, req } => {
+                    let reply = ask_history(shared, req);
+                    write_frame(&mut *lock(&writer), &Frame::AdminReply { id, reply })?;
+                    continue;
+                }
+                _ => continue,
             };
             let external = msg.ctx();
             let ctx = *ids
@@ -433,7 +532,7 @@ fn history_worker(
     shared: &Shared,
     open: impl FnOnce() -> Option<Recorder>,
     base: MemLexicon,
-    rx: Receiver<Effect>,
+    rx: Receiver<HistoryMsg>,
 ) {
     let Some(mut rec) = open() else {
         return;
@@ -443,7 +542,15 @@ fn history_worker(
     let mut last_prune = Instant::now();
     loop {
         match rx.recv_timeout(PRUNE_CHECK) {
-            Ok(eff) => {
+            Ok(HistoryMsg::Admin(req, reply)) => {
+                let (resp, changed) = admin(&base, &mut rec, req);
+                if changed {
+                    since_refresh = 0;
+                    refresh(shared, &base, &mut rec);
+                }
+                reply.send(resp).ok();
+            }
+            Ok(HistoryMsg::Effect(eff)) => {
                 let Some((ev, record)) = to_event(eff) else {
                     continue;
                 };
@@ -905,7 +1012,7 @@ mod tests {
     fn spawn_history(
         shared: &Arc<Shared>,
         open: impl FnOnce() -> Option<Recorder> + Send + 'static,
-        rx: Receiver<Effect>,
+        rx: Receiver<HistoryMsg>,
     ) -> thread::JoinHandle<()> {
         let s = Arc::clone(shared);
         let base = MemLexicon::from_tsv(SAMPLE_LEX).unwrap();
@@ -969,13 +1076,13 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let h = spawn_history(&shared, move || recorder_at(path), rx);
         wait_for(&shared, "su3cl3", "你好");
-        tx.send(Effect::WordLearned {
+        tx.send(HistoryMsg::Effect(Effect::WordLearned {
             ctx: 1,
             program: "kate".into(),
             zhuyin: "ㄋㄧˇ ㄏㄠˇ".into(),
             text: "妳好".into(),
             record: true,
-        })
+        }))
         .unwrap();
         wait_for(&shared, "su3cl3", "妳好");
         drop(tx);
@@ -991,13 +1098,13 @@ mod tests {
         let h = spawn_history(&shared, move || recorder_at(path), rx);
         wait_for(&shared, "e03", "感");
         for _ in 0..REFRESH_EVERY {
-            tx.send(Effect::CandidateChosen {
+            tx.send(HistoryMsg::Effect(Effect::CandidateChosen {
                 ctx: 1,
                 program: "kate".into(),
                 zhuyin: "ㄍㄢˇ".into(),
                 chosen: "敢".into(),
                 record: true,
-            })
+            }))
             .unwrap();
         }
         wait_for(&shared, "e03", "敢");
@@ -1013,18 +1120,220 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let h = spawn_history(&shared, move || recorder_at(path), rx);
         for _ in 0..REFRESH_EVERY * 2 {
-            tx.send(Effect::CandidateChosen {
+            tx.send(HistoryMsg::Effect(Effect::CandidateChosen {
                 ctx: 1,
                 program: "kate".into(),
                 zhuyin: "ㄍㄢˇ".into(),
                 chosen: "敢".into(),
                 record: false,
-            })
+            }))
             .unwrap();
         }
         drop(tx);
         h.join().unwrap();
         assert_eq!(type_and_clear(&shared, 1, "e03"), "感");
+    }
+
+    fn ask(tx: &Sender<HistoryMsg>, req: AdminReq) -> AdminReply {
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(HistoryMsg::Admin(req, rtx)).unwrap();
+        rrx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn add(tx: &Sender<HistoryMsg>, zhuyin: &str, text: &str) -> AdminReply {
+        ask(
+            tx,
+            AdminReq::AddWord {
+                zhuyin: zhuyin.into(),
+                text: text.into(),
+            },
+        )
+    }
+
+    fn listed(tx: &Sender<HistoryMsg>) -> Vec<WordInfo> {
+        match ask(tx, AdminReq::ListWords) {
+            AdminReply::Words { words, .. } => words,
+            other => panic!("預期詞表，收到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn added_words_work_immediately_and_can_be_forgotten() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        wait_for(&shared, "su3cl3", "你好");
+
+        assert_eq!(add(&tx, "ㄋㄧˇ ㄏㄠˇ", "妳好"), AdminReply::Done);
+        assert_eq!(type_and_clear(&shared, 1, "su3cl3"), "妳好");
+        let words = listed(&tx);
+        assert_eq!(words.len(), 1);
+        assert!(words[0].manual && words[0].text == "妳好");
+
+        assert_eq!(
+            ask(
+                &tx,
+                AdminReq::ForgetWord {
+                    text: "妳好".into()
+                }
+            ),
+            AdminReply::Done
+        );
+        assert_eq!(type_and_clear(&shared, 1, "su3cl3"), "你好");
+        assert!(listed(&tx).is_empty());
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn adding_without_zhuyin_uses_the_lexicon_readings() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        assert_eq!(add(&tx, "", "妳好"), AdminReply::Done);
+        let words = listed(&tx);
+        assert_eq!(words[0].zhuyin, "ㄋㄧˇ ㄏㄠˇ");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_words_are_rejected_with_a_reason() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        for (zhuyin, text) in [
+            ("ㄋㄧˇ", "妳好"),
+            ("ㄋㄧˇ ㄏㄠˇ ㄏㄠˇ", "妳好"),
+            ("abc def", "妳好"),
+            ("ㄋㄧˇ ㄏㄠˇ", ""),
+            ("ㄋㄧˇ ㄏㄠˇ", "hi"),
+            ("ㄋㄧˇ ㄏㄠˇ", "妳 好"),
+            ("ㄋㄧˇ ㄏㄠˇ", "一二三四五六七"),
+            ("", "妳?"),
+        ] {
+            assert!(
+                matches!(add(&tx, zhuyin, text), AdminReply::Error(_)),
+                "{zhuyin:?} {text:?}"
+            );
+        }
+        assert!(listed(&tx).is_empty());
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn toneless_first_tone_zhuyin_is_normalized() {
+        let base = MemLexicon::from_tsv(SAMPLE_LEX).unwrap();
+        let (zhuyin, text) = normalize_word(&base, " ㄋㄧˇ   ㄏㄠˇ ", " 妳好 ").unwrap();
+        assert_eq!((zhuyin.as_str(), text.as_str()), ("ㄋㄧˇ ㄏㄠˇ", "妳好"));
+        let (zhuyin, _) = normalize_word(&base, "ㄅㄚ", "爸").unwrap();
+        assert_eq!(zhuyin, "ㄅㄚ");
+    }
+
+    #[test]
+    fn forgetting_all_learned_words_and_clearing_history() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        add(&tx, "ㄋㄧˇ ㄏㄠˇ", "妳好");
+        tx.send(HistoryMsg::Effect(Effect::CandidateChosen {
+            ctx: 1,
+            program: "kate".into(),
+            zhuyin: "ㄍㄢˇ".into(),
+            chosen: "敢".into(),
+            record: true,
+        }))
+        .unwrap();
+        assert_eq!(ask(&tx, AdminReq::ForgetLearned), AdminReply::Done);
+        assert!(listed(&tx).is_empty());
+        assert_eq!(ask(&tx, AdminReq::ClearHistory), AdminReply::Done);
+        assert_eq!(type_and_clear(&shared, 1, "su3cl3"), "你好");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn admin_requests_fail_cleanly_without_history() {
+        let (shared, _worker) = shared();
+        assert!(matches!(
+            ask_history(&shared, AdminReq::ListWords),
+            AdminReply::Error(_)
+        ));
+        let (client, handle) = spawn_client(&shared);
+        let mut client = client;
+        write_frame(
+            &mut client,
+            &Frame::Admin {
+                id: 9,
+                req: AdminReq::ClearHistory,
+            },
+        )
+        .unwrap();
+        match read_frame(&mut client).unwrap() {
+            Frame::AdminReply {
+                id: 9,
+                reply: AdminReply::Error(_),
+            } => {}
+            other => panic!("預期錯誤回應，收到 {other:?}"),
+        }
+        let r = type_keys(&mut client, 3, "su3cl3");
+        assert_eq!(preedit(&r), "你好");
+        drop(client);
+        handle.join().unwrap().unwrap_err();
+    }
+
+    #[test]
+    fn admin_requests_reach_the_worker_over_a_connection() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        let shared = Arc::new(Shared {
+            engine: Mutex::new(Engine::new(
+                Box::new(Dachen),
+                Arc::new(MemLexicon::from_tsv(SAMPLE_LEX).unwrap()),
+                english(),
+                EngineConfig::default(),
+            )),
+            routes: Mutex::new(HashMap::new()),
+            next_ctx: AtomicU64::new(1),
+            predictor: shared.predictor.clone(),
+            history: Some(tx.clone()),
+        });
+        let (mut client, handle) = spawn_client(&shared);
+        write_frame(
+            &mut client,
+            &Frame::Admin {
+                id: 4,
+                req: AdminReq::AddWord {
+                    zhuyin: String::new(),
+                    text: "妳好".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Frame::AdminReply {
+                id: 4,
+                reply: AdminReply::Done
+            }
+        );
+        drop(client);
+        handle.join().unwrap().unwrap_err();
+        drop(tx);
+        drop(shared);
+        h.join().unwrap();
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub const MAX_FRAME_LEN: usize = 1 << 20; // 1 MiB
 pub const MAX_STR_LEN: usize = 256 << 10; // 256 KiB
 /// 單一陣列（動作列表、預編輯片段、候選清單）的元素數上限。
 pub const MAX_ITEMS: usize = 1024;
+pub const MAX_WORDS: usize = 8192;
 /// FrameBuf 最多暫存的位元組數，防止對端只送資料、不讓 pop 消化。
 pub const MAX_BUFFERED: usize = 4 * (MAX_FRAME_LEN + 4);
 
@@ -180,10 +181,36 @@ pub struct Response {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminReq {
+    ListWords,
+    ForgetWord { text: String },
+    AddWord { zhuyin: String, text: String },
+    ForgetLearned,
+    ClearHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordInfo {
+    pub zhuyin: String,
+    pub text: String,
+    pub count: u32,
+    pub manual: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminReply {
+    Words { total: u32, words: Vec<WordInfo> },
+    Done,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Request { id: u32, msg: ShellMsg },
     Response { id: u32, resp: Response },
     Push { ctx: CtxId, actions: Vec<Action> },
+    Admin { id: u32, req: AdminReq },
+    AdminReply { id: u32, reply: AdminReply },
 }
 
 /// 編碼、解碼與串流處理共用的錯誤型別。
@@ -515,6 +542,47 @@ impl Frame {
                 w.u64(*ctx);
                 enc_actions(&mut w, actions)?;
             }
+            Frame::Admin { id, req } => {
+                w.u8(4);
+                w.u32(*id);
+                match req {
+                    AdminReq::ListWords => w.u8(1),
+                    AdminReq::ForgetWord { text } => {
+                        w.u8(2);
+                        w.str(text)?;
+                    }
+                    AdminReq::AddWord { zhuyin, text } => {
+                        w.u8(3);
+                        w.str(zhuyin)?;
+                        w.str(text)?;
+                    }
+                    AdminReq::ForgetLearned => w.u8(4),
+                    AdminReq::ClearHistory => w.u8(5),
+                }
+            }
+            Frame::AdminReply { id, reply } => {
+                w.u8(5);
+                w.u32(*id);
+                match reply {
+                    AdminReply::Words { total, words } => {
+                        w.u8(1);
+                        w.u32(*total);
+                        check_size("詞表", words.len(), MAX_WORDS)?;
+                        w.u32(words.len() as u32);
+                        for i in words {
+                            w.str(&i.zhuyin)?;
+                            w.str(&i.text)?;
+                            w.u32(i.count);
+                            w.bool(i.manual);
+                        }
+                    }
+                    AdminReply::Done => w.u8(2),
+                    AdminReply::Error(msg) => {
+                        w.u8(3);
+                        w.str(msg)?;
+                    }
+                }
+            }
         }
 
         let payload_len = w.0.len() - 4;
@@ -582,6 +650,59 @@ impl Frame {
                 let ctx = r.u64()?;
                 let actions = dec_actions(&mut r)?;
                 Frame::Push { ctx, actions }
+            }
+            4 => {
+                let id = r.u32()?;
+                let req = match r.u8()? {
+                    1 => AdminReq::ListWords,
+                    2 => AdminReq::ForgetWord { text: r.str()? },
+                    3 => AdminReq::AddWord {
+                        zhuyin: r.str()?,
+                        text: r.str()?,
+                    },
+                    4 => AdminReq::ForgetLearned,
+                    5 => AdminReq::ClearHistory,
+                    t => {
+                        return Err(ProtoError::UnknownTag {
+                            field: "管理指令",
+                            tag: t,
+                        });
+                    }
+                };
+                Frame::Admin { id, req }
+            }
+            5 => {
+                let id = r.u32()?;
+                let reply = match r.u8()? {
+                    1 => {
+                        let total = r.u32()?;
+                        let n = r.u32()? as usize;
+                        check_size("詞表", n, MAX_WORDS)?;
+                        let have = payload.len() - r.p;
+                        if n > have {
+                            return Err(ProtoError::Truncated { need: n, have });
+                        }
+                        let mut words = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            words.push(WordInfo {
+                                zhuyin: r.str()?,
+                                text: r.str()?,
+                                count: r.u32()?,
+                                manual: r.bool()?,
+                            });
+                        }
+                        AdminReply::Words { total, words }
+                    }
+                    2 => AdminReply::Done,
+                    3 => AdminReply::Error(r.str()?),
+                    t => {
+                        return Err(ProtoError::UnknownTag {
+                            field: "管理回應",
+                            tag: t,
+                        });
+                    }
+                };
+                Frame::AdminReply { id, reply }
             }
             t => {
                 return Err(ProtoError::UnknownTag {
@@ -809,6 +930,111 @@ mod tests {
         p.extend_from_slice(&0u32.to_le_bytes()); // named
         p.extend_from_slice(&0u32.to_le_bytes()); // mods
         assert_eq!(Frame::decode(&p), Err(ProtoError::BadChar(0xD800)));
+    }
+
+    #[test]
+    fn admin_frames_roundtrip() {
+        let frames = vec![
+            Frame::Admin {
+                id: 1,
+                req: AdminReq::ListWords,
+            },
+            Frame::Admin {
+                id: 2,
+                req: AdminReq::ForgetWord {
+                    text: "王小名".into(),
+                },
+            },
+            Frame::Admin {
+                id: 3,
+                req: AdminReq::AddWord {
+                    zhuyin: "ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ".into(),
+                    text: "王小明".into(),
+                },
+            },
+            Frame::Admin {
+                id: 4,
+                req: AdminReq::ForgetLearned,
+            },
+            Frame::Admin {
+                id: 5,
+                req: AdminReq::ClearHistory,
+            },
+            Frame::AdminReply {
+                id: 1,
+                reply: AdminReply::Words {
+                    total: 9,
+                    words: vec![WordInfo {
+                        zhuyin: "ㄌㄧˇ ㄏㄨㄚˋ".into(),
+                        text: "李華".into(),
+                        count: 3,
+                        manual: true,
+                    }],
+                },
+            },
+            Frame::AdminReply {
+                id: 2,
+                reply: AdminReply::Done,
+            },
+            Frame::AdminReply {
+                id: 3,
+                reply: AdminReply::Error("注音無效".into()),
+            },
+        ];
+        for f in frames {
+            let bytes = f.encode().unwrap();
+            assert_eq!(Frame::decode(&bytes[4..]).unwrap(), f);
+        }
+    }
+
+    #[test]
+    fn admin_frames_reject_bad_input() {
+        assert!(matches!(
+            Frame::decode(&[4, 0, 0, 0, 0, 9]),
+            Err(ProtoError::UnknownTag { .. })
+        ));
+        assert!(matches!(
+            Frame::decode(&[5, 0, 0, 0, 0, 9]),
+            Err(ProtoError::UnknownTag { .. })
+        ));
+        let mut huge = vec![5, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Frame::decode(&huge).is_err());
+        let mut lying = vec![5, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        lying.extend_from_slice(&5000u32.to_le_bytes());
+        assert!(matches!(
+            Frame::decode(&lying),
+            Err(ProtoError::Truncated { .. })
+        ));
+        let mut trailing = Frame::Admin {
+            id: 1,
+            req: AdminReq::ListWords,
+        }
+        .encode()
+        .unwrap();
+        trailing.push(0);
+        assert!(matches!(
+            Frame::decode(&trailing[4..]),
+            Err(ProtoError::TrailingBytes(1))
+        ));
+    }
+
+    #[test]
+    fn oversized_word_list_is_refused_when_encoding() {
+        let words = vec![
+            WordInfo {
+                zhuyin: String::new(),
+                text: String::new(),
+                count: 0,
+                manual: false,
+            };
+            MAX_WORDS + 1
+        ];
+        let f = Frame::AdminReply {
+            id: 1,
+            reply: AdminReply::Words { total: 0, words },
+        };
+        assert!(f.encode().is_err());
     }
 
     #[test]
