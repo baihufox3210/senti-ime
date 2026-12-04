@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SAMPLE_LEX: &str = include_str!("../../../data/lexicon.sample.tsv");
-const SAMPLE_EN: &str = include_str!("../../../data/english.sample.txt");
+const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
+const SAMPLE_EN: &str = include_str!("../../../data/en/words.sample.txt");
 
 const BOOST_SCALE: f32 = 0.5;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);

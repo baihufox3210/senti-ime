@@ -1,0 +1,22 @@
+# scripts/convert_english.py 使用的補充字表。
+# 每個區段以 [名稱] 開頭；# 開頭為註解，空行會略過。
+#   [contractions] 常用縮寫，頻率至少為 BOOST
+#   [tech]         開發用字，頻率至少為 BOOST
+#   [two_letter]   保留原頻率的雙字母字；其餘雙字母字（多為人名、縮寫）頻率降為 1
+
+[contractions]
+ain't aren't can't couldn't didn't doesn't don't hadn't hasn't haven't he'd
+he'll he's here's how's i'd i'll i'm i've isn't it'd it'll it's let's mightn't
+mustn't needn't shan't she'd she'll she's shouldn't that'll that's there's
+they'd they'll they're they've wasn't we'd we'll we're we've weren't what's
+where's who'd who'll who's won't wouldn't you'd you'll you're you've
+
+[tech]
+api app async auth backend bash bug cargo cli commit config cpu css debug deploy
+docker fcitx frontend gcc git github gitlab gpu html http https ime json kubectl
+linux llm localhost log merge npm pr python repo rust sql ssh sudo token ui url
+vim wayland yaml
+
+[two_letter]
+ah am an as at be by do eh go ha he hi hm if in is it me mr ms my no of oh ok on
+or ow so to uh um up us we ya ye yo

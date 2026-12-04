@@ -100,7 +100,7 @@ daemon 依序在 `~/.local/share/senti-ime/` 和 `/usr/share/senti-ime/` 尋找�
 | `english.txt` | 英文字表：每行一個字，可加 `<TAB>頻率` | 使用內建範例（只有幾十個字） |
 | `models/model.gguf` | 語言模型 | 停用語言模型 |
 
-格式範例請參考 `data/lexicon.sample.tsv` 與 `data/english.sample.txt`。
+格式範例請參考 `data/zh/lexicon.sample.tsv` 與 `data/en/words.sample.txt`。
 
 ### 紀錄金鑰
 

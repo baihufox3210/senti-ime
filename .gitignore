@@ -21,7 +21,8 @@ Thumbs.db
 *.local.toml
 
 /data/*
-!/data/*.sample.*
+!/data/zh/
+!/data/en/
 
 /dist/arch/src/
 /dist/arch/pkg/

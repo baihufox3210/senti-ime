@@ -1,0 +1,157 @@
+# 英文詞形規則，由 crates/ime-core/src/english.rs 在編譯時嵌入。
+# 每個區段以 [名稱] 開頭；# 開頭為註解，空行會略過。
+#   [forms]       不規則變化，同一行的字互為詞形
+#   [confusable]  易混淆字，同一行的字互為候選
+#   [function]    虛詞，不套用規則變化
+#   [capitalized] 一律大寫首字母的字
+
+[forms]
+be am is are was were been being
+have has had having
+do does did done doing
+go goes went gone going
+say says said saying
+make makes made making
+get gets got gotten getting
+know knows knew known knowing
+think thinks thought thinking
+take takes took taken taking
+see sees saw seen seeing
+come comes came coming
+give gives gave given giving
+find finds found finding
+tell tells told telling
+become becomes became becoming
+leave leaves left leaving
+feel feels felt feeling
+bring brings brought bringing
+begin begins began begun beginning
+keep keeps kept keeping
+hold holds held holding
+write writes wrote written writing
+stand stands stood standing
+hear hears heard hearing
+mean means meant meaning
+meet meets met meeting
+run runs ran running
+pay pays paid paying
+sit sits sat sitting
+speak speaks spoke spoken speaking
+lead leads led leading
+grow grows grew grown growing
+lose loses lost losing
+fall falls fell fallen falling
+send sends sent sending
+build builds built building
+understand understands understood understanding
+draw draws drew drawn drawing
+break breaks broke broken breaking
+spend spends spent spending
+rise rises rose risen rising
+drive drives drove driven driving
+buy buys bought buying
+wear wears wore worn wearing
+choose chooses chose chosen choosing
+eat eats ate eaten eating
+drink drinks drank drunk drinking
+sleep sleeps slept sleeping
+teach teaches taught teaching
+catch catches caught catching
+fight fights fought fighting
+forget forgets forgot forgotten forgetting
+sell sells sold selling
+fly flies flew flown flying
+swim swims swam swum swimming
+sing sings sang sung singing
+win wins won winning
+throw throws threw thrown throwing
+wake wakes woke woken waking
+hide hides hid hidden hiding
+ride rides rode ridden riding
+steal steals stole stolen stealing
+shake shakes shook shaken shaking
+feed feeds fed feeding
+hang hangs hung hanging
+shoot shoots shot shooting
+show shows showed shown showing
+bite bites bit bitten biting
+blow blows blew blown blowing
+dig digs dug digging
+freeze freezes froze frozen freezing
+forgive forgives forgave forgiven forgiving
+lend lends lent lending
+seek seeks sought seeking
+sink sinks sank sunk sinking
+stick sticks stuck sticking
+strike strikes struck striking
+swear swears swore sworn swearing
+tear tears tore torn tearing
+bend bends bent bending
+deal deals dealt dealing
+lay lays laid laying
+lie lies lay lain lying
+light lights lit lighting
+read reads reading
+put puts putting
+set sets setting
+let lets letting
+cut cuts cutting
+hit hits hitting
+shut shuts shutting
+hurt hurts hurting
+cost costs costing
+quit quits quitting
+can could
+will would
+shall should
+may might
+good better best
+bad worse worst
+far farther further farthest furthest
+man men
+woman women
+child children
+person people
+foot feet
+tooth teeth
+mouse mice
+
+[confusable]
+their there they're
+your you're
+its it's
+whose who's
+to too two
+then than
+affect effect
+accept except
+lose loose
+weather whether
+where were we're
+quite quiet
+advice advise
+hear here
+write right
+buy by bye
+piece peace
+brake break
+passed past
+principal principle
+desert dessert
+breath breathe
+know no
+new knew
+one won
+week weak
+wait weight
+through threw
+
+[function]
+a about after all an and any as at before both but by each either every for from
+he her here hers him his how i if in into it its me mine my neither no nor not
+of off on or our ours out over she so some than that the their theirs them then
+there these they this those to under until up us very we what when where which
+while who whom whose why with yet you your yours
+
+[capitalized]
+i i'm i'll i've i'd

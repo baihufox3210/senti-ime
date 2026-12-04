@@ -8,8 +8,8 @@ use ime_core::decoder::{Decoder, SegKind, Segment};
 use ime_core::segment::{Span, segment};
 use ime_core::{Dachen, EngineConfig, EnglishLexicon, MemLexicon, english, raw_from_str};
 
-const SAMPLE_LEX: &str = include_str!("../../../data/lexicon.sample.tsv");
-const SAMPLE_EN: &str = include_str!("../../../data/english.sample.txt");
+const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
+const SAMPLE_EN: &str = include_str!("../../../data/en/words.sample.txt");
 
 const USAGE: &str = "\
 用法：

@@ -1,157 +1,45 @@
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use crate::lexicon::EnglishLexicon;
 
-const IRREGULAR: &[&[&str]] = &[
-    &["be", "am", "is", "are", "was", "were", "been", "being"],
-    &["have", "has", "had", "having"],
-    &["do", "does", "did", "done", "doing"],
-    &["go", "goes", "went", "gone", "going"],
-    &["say", "says", "said", "saying"],
-    &["make", "makes", "made", "making"],
-    &["get", "gets", "got", "gotten", "getting"],
-    &["know", "knows", "knew", "known", "knowing"],
-    &["think", "thinks", "thought", "thinking"],
-    &["take", "takes", "took", "taken", "taking"],
-    &["see", "sees", "saw", "seen", "seeing"],
-    &["come", "comes", "came", "coming"],
-    &["give", "gives", "gave", "given", "giving"],
-    &["find", "finds", "found", "finding"],
-    &["tell", "tells", "told", "telling"],
-    &["become", "becomes", "became", "becoming"],
-    &["leave", "leaves", "left", "leaving"],
-    &["feel", "feels", "felt", "feeling"],
-    &["bring", "brings", "brought", "bringing"],
-    &["begin", "begins", "began", "begun", "beginning"],
-    &["keep", "keeps", "kept", "keeping"],
-    &["hold", "holds", "held", "holding"],
-    &["write", "writes", "wrote", "written", "writing"],
-    &["stand", "stands", "stood", "standing"],
-    &["hear", "hears", "heard", "hearing"],
-    &["mean", "means", "meant", "meaning"],
-    &["meet", "meets", "met", "meeting"],
-    &["run", "runs", "ran", "running"],
-    &["pay", "pays", "paid", "paying"],
-    &["sit", "sits", "sat", "sitting"],
-    &["speak", "speaks", "spoke", "spoken", "speaking"],
-    &["lead", "leads", "led", "leading"],
-    &["grow", "grows", "grew", "grown", "growing"],
-    &["lose", "loses", "lost", "losing"],
-    &["fall", "falls", "fell", "fallen", "falling"],
-    &["send", "sends", "sent", "sending"],
-    &["build", "builds", "built", "building"],
-    &["understand", "understands", "understood", "understanding"],
-    &["draw", "draws", "drew", "drawn", "drawing"],
-    &["break", "breaks", "broke", "broken", "breaking"],
-    &["spend", "spends", "spent", "spending"],
-    &["rise", "rises", "rose", "risen", "rising"],
-    &["drive", "drives", "drove", "driven", "driving"],
-    &["buy", "buys", "bought", "buying"],
-    &["wear", "wears", "wore", "worn", "wearing"],
-    &["choose", "chooses", "chose", "chosen", "choosing"],
-    &["eat", "eats", "ate", "eaten", "eating"],
-    &["drink", "drinks", "drank", "drunk", "drinking"],
-    &["sleep", "sleeps", "slept", "sleeping"],
-    &["teach", "teaches", "taught", "teaching"],
-    &["catch", "catches", "caught", "catching"],
-    &["fight", "fights", "fought", "fighting"],
-    &["forget", "forgets", "forgot", "forgotten", "forgetting"],
-    &["sell", "sells", "sold", "selling"],
-    &["fly", "flies", "flew", "flown", "flying"],
-    &["swim", "swims", "swam", "swum", "swimming"],
-    &["sing", "sings", "sang", "sung", "singing"],
-    &["win", "wins", "won", "winning"],
-    &["throw", "throws", "threw", "thrown", "throwing"],
-    &["wake", "wakes", "woke", "woken", "waking"],
-    &["hide", "hides", "hid", "hidden", "hiding"],
-    &["ride", "rides", "rode", "ridden", "riding"],
-    &["steal", "steals", "stole", "stolen", "stealing"],
-    &["shake", "shakes", "shook", "shaken", "shaking"],
-    &["feed", "feeds", "fed", "feeding"],
-    &["hang", "hangs", "hung", "hanging"],
-    &["shoot", "shoots", "shot", "shooting"],
-    &["show", "shows", "showed", "shown", "showing"],
-    &["bite", "bites", "bit", "bitten", "biting"],
-    &["blow", "blows", "blew", "blown", "blowing"],
-    &["dig", "digs", "dug", "digging"],
-    &["freeze", "freezes", "froze", "frozen", "freezing"],
-    &["forgive", "forgives", "forgave", "forgiven", "forgiving"],
-    &["lend", "lends", "lent", "lending"],
-    &["seek", "seeks", "sought", "seeking"],
-    &["sink", "sinks", "sank", "sunk", "sinking"],
-    &["stick", "sticks", "stuck", "sticking"],
-    &["strike", "strikes", "struck", "striking"],
-    &["swear", "swears", "swore", "sworn", "swearing"],
-    &["tear", "tears", "tore", "torn", "tearing"],
-    &["bend", "bends", "bent", "bending"],
-    &["deal", "deals", "dealt", "dealing"],
-    &["lay", "lays", "laid", "laying"],
-    &["lie", "lies", "lay", "lain", "lying"],
-    &["light", "lights", "lit", "lighting"],
-    &["read", "reads", "reading"],
-    &["put", "puts", "putting"],
-    &["set", "sets", "setting"],
-    &["let", "lets", "letting"],
-    &["cut", "cuts", "cutting"],
-    &["hit", "hits", "hitting"],
-    &["shut", "shuts", "shutting"],
-    &["hurt", "hurts", "hurting"],
-    &["cost", "costs", "costing"],
-    &["quit", "quits", "quitting"],
-    &["can", "could"],
-    &["will", "would"],
-    &["shall", "should"],
-    &["may", "might"],
-    &["good", "better", "best"],
-    &["bad", "worse", "worst"],
-    &["far", "farther", "further", "farthest", "furthest"],
-    &["man", "men"],
-    &["woman", "women"],
-    &["child", "children"],
-    &["person", "people"],
-    &["foot", "feet"],
-    &["tooth", "teeth"],
-    &["mouse", "mice"],
-];
+const RULES: &str = include_str!("../../../data/en/rules.txt");
 
-const CONFUSABLE: &[&[&str]] = &[
-    &["their", "there", "they're"],
-    &["your", "you're"],
-    &["its", "it's"],
-    &["whose", "who's"],
-    &["to", "too", "two"],
-    &["then", "than"],
-    &["affect", "effect"],
-    &["accept", "except"],
-    &["lose", "loose"],
-    &["weather", "whether"],
-    &["where", "were", "we're"],
-    &["quite", "quiet"],
-    &["advice", "advise"],
-    &["hear", "here"],
-    &["write", "right"],
-    &["buy", "by", "bye"],
-    &["piece", "peace"],
-    &["brake", "break"],
-    &["passed", "past"],
-    &["principal", "principle"],
-    &["desert", "dessert"],
-    &["breath", "breathe"],
-    &["know", "no"],
-    &["new", "knew"],
-    &["one", "won"],
-    &["week", "weak"],
-    &["wait", "weight"],
-    &["through", "threw"],
-];
+#[derive(Default)]
+struct Rules {
+    groups: Vec<Vec<String>>,
+    function: HashSet<String>,
+    capitalized: HashSet<String>,
+}
 
-const FUNCTION_WORDS: &[&str] = &[
-    "a", "about", "after", "all", "an", "and", "any", "as", "at", "before", "both", "but", "by",
-    "each", "either", "every", "for", "from", "he", "her", "here", "hers", "him", "his", "how",
-    "i", "if", "in", "into", "it", "its", "me", "mine", "my", "neither", "no", "nor", "not", "of",
-    "off", "on", "or", "our", "ours", "out", "over", "she", "so", "some", "than", "that", "the",
-    "their", "theirs", "them", "then", "there", "these", "they", "this", "those", "to", "under",
-    "until", "up", "us", "very", "we", "what", "when", "where", "which", "while", "who", "whom",
-    "whose", "why", "with", "yet", "you", "your", "yours",
-];
+impl Rules {
+    fn parse(src: &str) -> Self {
+        let mut rules = Rules::default();
+        let mut section = "";
+        for line in src.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name;
+                continue;
+            }
+            let words = line.split_whitespace().map(str::to_string);
+            match section {
+                "forms" | "confusable" => rules.groups.push(words.collect()),
+                "function" => rules.function.extend(words),
+                "capitalized" => rules.capitalized.extend(words),
+                _ => {}
+            }
+        }
+        rules
+    }
+}
+
+fn rules() -> &'static Rules {
+    static RULES_CELL: OnceLock<Rules> = OnceLock::new();
+    RULES_CELL.get_or_init(|| Rules::parse(RULES))
+}
 
 const MIN_STEM: usize = 3;
 
@@ -216,21 +104,22 @@ fn inflect(lemma: &str) -> Vec<String> {
 }
 
 fn groups(w: &str) -> impl Iterator<Item = &'static str> + '_ {
-    IRREGULAR
+    rules()
+        .groups
         .iter()
-        .chain(CONFUSABLE)
-        .filter(move |g| g.contains(&w))
-        .flat_map(|g| g.iter().copied())
+        .filter(move |g| g.iter().any(|x| x == w))
+        .flat_map(|g| g.iter().map(String::as_str))
 }
 
 pub fn forms(word: &str, en: &EnglishLexicon) -> Vec<String> {
     let w = word.to_lowercase();
     let mut out: Vec<String> = groups(&w).map(str::to_string).collect();
-    let inflectable = !FUNCTION_WORDS.contains(&w.as_str());
+    let function = &rules().function;
+    let inflectable = !function.contains(&w);
     let candidates = if inflectable { lemmas(&w) } else { Vec::new() };
     for lemma in candidates
         .into_iter()
-        .filter(|l| l.len() >= MIN_STEM && !FUNCTION_WORDS.contains(&l.as_str()) && en.contains(l))
+        .filter(|l| l.len() >= MIN_STEM && !function.contains(l) && en.contains(l))
     {
         out.extend(groups(&lemma).map(str::to_string));
         out.push(lemma.clone());
@@ -266,7 +155,6 @@ pub fn capitalize(word: &str) -> String {
         .unwrap_or_default()
 }
 
-const PRONOUN_I: &[&str] = &["i", "i'm", "i'll", "i've", "i'd"];
 const SENTENCE_END: &[char] = &['.', '!', '?', '。', '！', '？'];
 
 pub fn auto_case(word: &str, before: &str) -> Option<String> {
@@ -276,7 +164,7 @@ pub fn auto_case(word: &str, before: &str) -> Option<String> {
     let tail = before.trim_end();
     let sentence_start = tail.ends_with(SENTENCE_END) && tail.len() < before.len()
         || tail.ends_with(['。', '！', '？']);
-    (PRONOUN_I.contains(&word) || sentence_start).then(|| capitalize(word))
+    (rules().capitalized.contains(word) || sentence_start).then(|| capitalize(word))
 }
 
 pub fn contextual(word: &str, en: &EnglishLexicon, n: usize) -> Vec<String> {
@@ -326,6 +214,32 @@ mod tests {
              tea\t5\nhappy\t40\nhappier\t10\nhappily\t5\n",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn rules_file_has_every_section() {
+        let r = Rules::parse(RULES);
+        assert!(r.groups.len() > 100);
+        assert!(r.function.contains("the") && r.function.contains("she"));
+        assert!(r.capitalized.contains("i") && r.capitalized.contains("i'm"));
+        let all = r
+            .groups
+            .iter()
+            .flatten()
+            .chain(&r.function)
+            .chain(&r.capitalized);
+        for w in all {
+            assert_eq!(*w, w.to_lowercase(), "規則檔應全部小寫：{w}");
+        }
+        assert!(r.groups.iter().all(|g| g.len() >= 2));
+    }
+
+    #[test]
+    fn parse_skips_comments_blank_lines_and_unknown_sections() {
+        let r = Rules::parse("# c\n\n[forms]\ngo went\n[other]\nx y\n[function]\nthe a\n");
+        assert_eq!(r.groups, [["go", "went"]]);
+        assert_eq!(r.function.len(), 2);
+        assert!(r.capitalized.is_empty());
     }
 
     #[test]

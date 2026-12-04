@@ -8,8 +8,8 @@ use ime_core::segment::{Costs, segment};
 use ime_protocol::{Action, CtxId, KeyEvent, NamedKey, Response, ShellMsg, caps};
 use std::sync::Arc;
 
-const LEX: &str = include_str!("../../../data/lexicon.sample.tsv");
-const EN: &str = include_str!("../../../data/english.sample.txt");
+const LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
+const EN: &str = include_str!("../../../data/en/words.sample.txt");
 const CTX: CtxId = 1;
 
 fn convert(keys: &str) -> String {
