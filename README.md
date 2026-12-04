@@ -9,6 +9,8 @@
 - **中英混打**：例如輸入 `hello su3cl3` 會得到「hello 你好」，系統會自動判斷哪些按鍵是英文單字、哪些是注音。
 - **整句選字**：依據詞頻與前後文挑選最通順的句子，選過的字會一直保留。
 - **語言模型輔助**（可選）：用 llama.cpp 在本機執行 GGUF 模型，幫忙修正選字，並在游標後面以灰字提示接下來可能要打的內容；只有模型夠有把握時才會出現提示。
+- **英文選字**：內建約 4.7 萬字、帶詞頻的英文字表。在英文單字上按 `↓` 會列出拼字修正（teh → the）、詞形變化（go → went）和單字補完（hel → hello）。
+- **依前後文挑英文用字**：打完的英文單字會交給語言模型依前後文判斷，自動修正詞形與易混淆字，例如「I go to school yesterday」→ went、「their is a cat」→ there；按 Backspace 可以還原。句首與 `i` 會自動大寫。
 - **全形標點**：沿用新酷音的按鍵配置。
 - **個人化**：依照你選過的詞調整排序。輸入紀錄會先加密才存到硬碟，密碼欄、終端機與密碼管理程式中的輸入一律不記錄，紀錄保留 180 天。
 
@@ -25,7 +27,7 @@ systemctl --user enable --now senti-ime-daemon
 
 接著在 fcitx5 設定中加入「Senti 注音」輸入法。
 
-套件內容：daemon（含 llama.cpp）、fcitx5 外掛、systemd 使用者服務、新酷音詞庫（建置時從 libchewing-data 下載並轉換）、語言模型 Qwen3.5-0.8B Q8_0（約 800 MB）。所有下載都固定版本並驗證 SHA-256。
+套件內容：daemon（含 llama.cpp）、fcitx5 外掛、systemd 使用者服務、新酷音詞庫與英文字表（建置時從 libchewing-data 與 FrequencyWords 下載並轉換）、語言模型 Qwen3.5-0.8B Q8_0（約 800 MB）。所有下載都固定版本並驗證 SHA-256。
 
 ### 手動安裝
 
@@ -54,7 +56,7 @@ scripts/fetch_lexicon.sh
 | 注音鍵（大千） | 打注音；按下聲調鍵後，該音節轉成中文 |
 | 大寫字母 | 強制當成英文 |
 | `Tab` | 把游標前面的詞在中文和英文之間切換；在標點後面按則切換全形／半形 |
-| `↓` | 開啟游標處的候選字；用 `1`–`9`、空白鍵或 `Enter` 選字，`PageUp`／`PageDown` 換頁 |
+| `↓` | 開啟游標處的候選字（中文或英文）；用 `1`–`9`、空白鍵或 `Enter` 選字，`PageUp`／`PageDown` 換頁 |
 | `←` `→` `Home` `End` | 以音節為單位移動游標 |
 | `→`（在最後面） | 接受灰色提示字 |
 | `Backspace` `Delete` | 已轉成中文的字一次刪一個字；還在打的注音和英文一次刪一個按鍵 |
@@ -95,7 +97,7 @@ daemon 依序在 `~/.local/share/senti-ime/` 和 `/usr/share/senti-ime/` 尋找�
 | 檔案 | 內容 | 找不到時 |
 |---|---|---|
 | `lexicon.tsv` | 中文詞庫：`詞<TAB>注音<TAB>頻率` | 使用內建範例（只有幾十個詞） |
-| `english.txt` | 英文字表：每行一個字，可加 `<TAB>頻率` | 使用內建範例 |
+| `english.txt` | 英文字表：每行一個字，可加 `<TAB>頻率` | 使用內建範例（只有幾十個字） |
 | `models/model.gguf` | 語言模型 | 停用語言模型 |
 
 格式範例請參考 `data/lexicon.sample.tsv` 與 `data/english.sample.txt`。
@@ -140,4 +142,5 @@ IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv cargo run -p ime-cli -- nbest 3
 另外使用的資料：
 
 - 中文詞庫轉換自 [libchewing-data](https://github.com/chewing/libchewing-data)，LGPL-2.1-or-later，Copyright (c) libchewing Core Team。詞庫不會編進程式，只在安裝或打包時下載。
+- 英文字表轉換自 [FrequencyWords](https://github.com/hermitdave/FrequencyWords)，CC-BY-SA-4.0，Copyright (c) Hermit Dave。同樣只在安裝或打包時下載。
 - 語言模型 [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF)，Apache-2.0。
