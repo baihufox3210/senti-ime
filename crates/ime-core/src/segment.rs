@@ -272,7 +272,8 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
                 .get(j + 1)
                 .is_some_and(|nx| nx.ch == ' ' && nx.hint != LangHint::Zh)
             {
-                lat.relax(base, i, j + 2, cost, || {
+                let spaced = if all_digit { cost + costs.space } else { cost };
+                lat.relax(base, i, j + 2, spaced, || {
                     SpanKind::English(format!("{word} "))
                 });
             }
@@ -363,6 +364,20 @@ mod tests {
             texts(&seg(&keys("programing", LangHint::Auto), &en)),
             vec!["programing"]
         );
+    }
+
+    #[test]
+    fn digit_rime_with_tone_one_is_a_syllable() {
+        for (input, want) in [("0 ", "ㄢ"), ("8 ", "ㄚ"), ("9 ", "ㄞ"), ("5 ", "ㄓ")] {
+            let spans = seg(&keys(input, LangHint::Auto), &none());
+            assert_eq!(texts(&spans), vec![want], "{input:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_followed_by_a_space_stay_numbers() {
+        let spans = seg(&keys("2024 ", LangHint::Auto), &none());
+        assert_eq!(texts(&spans), vec!["2024", " "]);
     }
 
     #[test]
