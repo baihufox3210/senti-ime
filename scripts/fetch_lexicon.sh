@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION=v2026.3.22
-BASE=https://raw.githubusercontent.com/chewing/libchewing-data/$VERSION/dict/chewing
+CHEWING=v2026.3.22
+CHEWING_BASE=https://raw.githubusercontent.com/chewing/libchewing-data/$CHEWING/dict/chewing
+FREQWORDS=525f9b560de45753a5ea01069454e72e9aa541c6
+FREQWORDS_URL=https://raw.githubusercontent.com/hermitdave/FrequencyWords/$FREQWORDS/content/2018/en/en_50k.txt
 SUMS="c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428  tsi.csv
-da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a  word.csv"
+da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a  word.csv
+5351ff405b1126ef555791dd4d9798a48e3e9a501a9fc481a9da957752cfb458  en_50k.txt"
 
 usage() {
     echo "用法：$0 [目標目錄]" >&2
-    echo "  下載 libchewing-data $VERSION（LGPL-2.1-or-later），轉換成 lexicon.tsv 後安裝" >&2
+    echo "  下載 libchewing-data $CHEWING（LGPL-2.1-or-later）與 FrequencyWords（CC-BY-SA-4.0）" >&2
+    echo "  轉換成 lexicon.tsv 與 english.txt 後安裝" >&2
     echo "  未指定目錄時安裝到 \${XDG_DATA_HOME:-~/.local/share}/senti-ime" >&2
     echo "  打包時可指定 \"\$pkgdir/usr/share/senti-ime\"" >&2
     exit 2
@@ -29,11 +33,16 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-for f in tsi.csv word.csv; do
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/$f" "$BASE/$f"
-done
+fetch() {
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/$1" "$2"
+}
+fetch tsi.csv "$CHEWING_BASE/tsi.csv"
+fetch word.csv "$CHEWING_BASE/word.csv"
+fetch en_50k.txt "$FREQWORDS_URL"
 (cd "$tmp" && sha256sum --quiet -c <<<"$SUMS")
 
 python3 -I "$here/convert_chewing.py" "$tmp/tsi.csv" "$tmp/word.csv" >"$tmp/lexicon.tsv"
+python3 -I "$here/convert_english.py" "$tmp/en_50k.txt" >"$tmp/english.txt"
 install -m 644 "$tmp/lexicon.tsv" "$dest/lexicon.tsv"
-echo "已安裝 $dest/lexicon.tsv（libchewing-data $VERSION）" >&2
+install -m 644 "$tmp/english.txt" "$dest/english.txt"
+echo "已安裝 $dest/lexicon.tsv 與 $dest/english.txt" >&2

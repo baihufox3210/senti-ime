@@ -25,12 +25,14 @@ pub struct Costs {
     pub zh_pending: f32,
     pub zh_unmapped: f32,
     pub en_dict_word: f32,
+    pub en_rare_word: f32,
     pub en_unknown_base: f32,
     pub en_unknown_per_char: f32,
     pub en_number_base: f32,
     pub en_number_per_char: f32,
     pub space: f32,
     pub punct: f32,
+    pub en_glue: f32,
     pub max_en_word: usize,
 }
 
@@ -41,12 +43,14 @@ impl Default for Costs {
             zh_pending: 1.2,
             zh_unmapped: 50.0,
             en_dict_word: 0.9,
+            en_rare_word: 1.5,
             en_unknown_base: 2.0,
             en_unknown_per_char: 0.9,
             en_number_base: 0.8,
             en_number_per_char: 0.1,
             space: 0.5,
             punct: 0.5,
+            en_glue: 10.0,
             max_en_word: 32,
         }
     }
@@ -57,8 +61,10 @@ impl Costs {
         let n = chars as f32;
         if all_digit {
             self.en_number_base + self.en_number_per_char * n
-        } else if en.contains(word) {
+        } else if en.is_common(word) {
             self.en_dict_word
+        } else if en.contains(word) {
+            self.en_rare_word
         } else {
             self.en_unknown_base + self.en_unknown_per_char * n
         }
@@ -143,6 +149,11 @@ impl Lattice {
         out.reverse();
         out
     }
+}
+
+fn in_word_apostrophe(raw: &[RawKey], j: usize) -> bool {
+    let letter = |k: &RawKey| k.ch.is_ascii_alphabetic() && k.hint != LangHint::Zh;
+    raw[j].ch == '\'' && j > 0 && letter(&raw[j - 1]) && raw.get(j + 1).is_some_and(letter)
 }
 
 fn is_better(cand: &State, cur: Option<&State>) -> bool {
@@ -230,6 +241,12 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
             });
         }
 
+        let glue = match &lat.back[i] {
+            Some(SpanKind::English(w)) if w.ends_with(|c: char| c.is_ascii_alphanumeric()) => {
+                costs.en_glue
+            }
+            _ => 0.0,
+        };
         let mut word = String::new();
         let mut chars = 0usize;
         let mut all_digit = true;
@@ -238,14 +255,16 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
             if kj.ch == ' '
                 || kj.hint == LangHint::Zh
                 || chars == costs.max_en_word
-                || (kj.hint != LangHint::En && punct::fullwidth(kj.ch).is_some())
+                || (kj.hint != LangHint::En
+                    && punct::fullwidth(kj.ch).is_some()
+                    && !in_word_apostrophe(raw, j))
             {
                 break;
             }
             word.push(kj.ch);
             chars += 1;
             all_digit &= kj.ch.is_ascii_digit();
-            let cost = costs.english(&word, chars, all_digit, en);
+            let cost = costs.english(&word, chars, all_digit, en) + glue;
 
             lat.relax(base, i, j + 1, cost, || SpanKind::English(word.clone()));
 
@@ -318,6 +337,32 @@ mod tests {
         let raw = keys("hello!", LangHint::Auto);
         let spans = seg(&raw, &none());
         assert_eq!(texts(&spans), vec!["hello", "！"]);
+    }
+
+    #[test]
+    fn apostrophe_inside_a_known_word_stays_english() {
+        let en = EnglishLexicon::from_list("don't\nknow\n").unwrap();
+        let raw = keys("don't know", LangHint::Auto);
+        assert_eq!(texts(&seg(&raw, &en)), vec!["don't", " ", "know"]);
+    }
+
+    #[test]
+    fn apostrophe_after_zhuyin_is_still_punctuation() {
+        let raw = keys("su3'cl3", LangHint::Auto);
+        assert_eq!(texts(&seg(&raw, &none())), vec!["ㄋㄧˇ", "、", "ㄏㄠˇ"]);
+    }
+
+    #[test]
+    fn unknown_words_are_not_split_into_dictionary_pieces() {
+        let en = EnglishLexicon::from_list("rec\ni\neve\nprogram\ning\n").unwrap();
+        assert_eq!(
+            texts(&seg(&keys("recieve", LangHint::Auto), &en)),
+            vec!["recieve"]
+        );
+        assert_eq!(
+            texts(&seg(&keys("programing", LangHint::Auto), &en)),
+            vec!["programing"]
+        );
     }
 
     #[test]

@@ -212,9 +212,14 @@ impl Lexicon for MemLexicon {
     }
 }
 
+const COMMON_RANK: usize = 2000;
+const EDIT_ALPHABET: &str = "abcdefghijklmnopqrstuvwxyz'";
+
 #[derive(Debug, Default)]
 pub struct EnglishLexicon {
     words: HashMap<String, f32>,
+    sorted: Vec<String>,
+    common: f32,
 }
 
 impl EnglishLexicon {
@@ -240,15 +245,99 @@ impl EnglishLexicon {
                 .and_modify(|f| *f = f.max(freq))
                 .or_insert(freq);
         }
-        Ok(EnglishLexicon { words })
+        let mut lex = EnglishLexicon {
+            words,
+            ..Default::default()
+        };
+        lex.reindex();
+        Ok(lex)
+    }
+
+    fn reindex(&mut self) {
+        self.sorted = self.words.keys().cloned().collect();
+        self.sorted.sort_unstable();
+        self.common = if self.words.len() <= COMMON_RANK {
+            0.0
+        } else {
+            let mut f: Vec<f32> = self.words.values().copied().collect();
+            let (_, nth, _) = f.select_nth_unstable_by(COMMON_RANK - 1, |a, b| b.total_cmp(a));
+            *nth
+        };
+    }
+
+    pub fn freq(&self, w: &str) -> Option<f32> {
+        if w.chars().any(char::is_uppercase) {
+            self.words.get(&w.to_lowercase()).copied()
+        } else {
+            self.words.get(w).copied()
+        }
     }
 
     pub fn contains(&self, w: &str) -> bool {
-        if w.chars().any(char::is_uppercase) {
-            self.words.contains_key(&w.to_lowercase())
-        } else {
-            self.words.contains_key(w)
+        self.freq(w).is_some()
+    }
+
+    pub fn is_common(&self, w: &str) -> bool {
+        self.freq(w).is_some_and(|f| f >= self.common)
+    }
+
+    fn by_freq(&self, mut words: Vec<String>, n: usize) -> Vec<String> {
+        words.sort_by(|a, b| {
+            let fa = self.words.get(a).copied().unwrap_or(0.0);
+            let fb = self.words.get(b).copied().unwrap_or(0.0);
+            fb.total_cmp(&fa).then_with(|| a.cmp(b))
+        });
+        words.dedup();
+        words.truncate(n);
+        words
+    }
+
+    pub fn completions(&self, prefix: &str, n: usize) -> Vec<String> {
+        let prefix = prefix.to_lowercase();
+        if prefix.is_empty() {
+            return Vec::new();
         }
+        let from = self
+            .sorted
+            .partition_point(|w| w.as_str() < prefix.as_str());
+        let hits = self.sorted[from..]
+            .iter()
+            .take_while(|w| w.starts_with(&prefix))
+            .filter(|w| **w != prefix)
+            .cloned()
+            .collect();
+        self.by_freq(hits, n)
+    }
+
+    pub fn corrections(&self, word: &str, n: usize) -> Vec<String> {
+        let word = word.to_lowercase();
+        let chars: Vec<char> = word.chars().collect();
+        let mut hits = Vec::new();
+        let mut keep = |cand: String| {
+            if cand != word && self.words.contains_key(&cand) {
+                hits.push(cand);
+            }
+        };
+        for i in 0..=chars.len() {
+            let (l, r) = chars.split_at(i);
+            let l: String = l.iter().collect();
+            if let Some((_, rest)) = r.split_first() {
+                let rest: String = rest.iter().collect();
+                keep(format!("{l}{rest}"));
+                for c in EDIT_ALPHABET.chars() {
+                    keep(format!("{l}{c}{rest}"));
+                }
+            }
+            if let [a, b, rest @ ..] = r {
+                let rest: String = rest.iter().collect();
+                keep(format!("{l}{b}{a}{rest}"));
+            }
+            let r: String = r.iter().collect();
+            for c in EDIT_ALPHABET.chars() {
+                keep(format!("{l}{c}{r}"));
+            }
+        }
+        self.by_freq(hits, n)
     }
 
     pub fn add(&mut self, w: &str) {
@@ -257,6 +346,7 @@ impl EnglishLexicon {
             return;
         }
         self.words.entry(w.to_lowercase()).or_insert(1.0);
+        self.reindex();
     }
 }
 
@@ -427,6 +517,50 @@ mod tests {
         assert!(lex.contains("tokio"));
         lex.add("   ");
         assert_eq!(lex.words.len(), 2);
+    }
+
+    #[test]
+    fn small_lists_treat_every_word_as_common() {
+        let lex = EnglishLexicon::from_list("rare\t1\nfrequent\t99\n").unwrap();
+        assert!(lex.is_common("rare") && lex.is_common("frequent"));
+        assert!(!lex.is_common("missing"));
+    }
+
+    #[test]
+    fn only_the_top_ranked_words_are_common() {
+        let src: String = (0..COMMON_RANK + 10)
+            .map(|i| format!("w{i}\t{}\n", COMMON_RANK + 10 - i))
+            .collect();
+        let lex = EnglishLexicon::from_list(&src).unwrap();
+        assert!(lex.is_common("w0"));
+        assert!(lex.is_common(&format!("w{}", COMMON_RANK - 1)));
+        assert!(!lex.is_common(&format!("w{}", COMMON_RANK)));
+    }
+
+    fn english() -> EnglishLexicon {
+        EnglishLexicon::from_list(
+            "the\t100\nthen\t40\nthey\t60\ntea\t5\nhello\t30\nhelp\t50\nhell\t10\nhe\t80\ndon't\t20\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn completions_are_ranked_by_frequency_and_exclude_the_prefix() {
+        let lex = english();
+        assert_eq!(lex.completions("hel", 9), ["help", "hello", "hell"]);
+        assert_eq!(lex.completions("He", 2), ["help", "hello"]);
+        assert_eq!(lex.completions("the", 9), ["they", "then"]);
+        assert!(lex.completions("xyz", 9).is_empty());
+        assert!(lex.completions("", 9).is_empty());
+    }
+
+    #[test]
+    fn corrections_cover_single_edits() {
+        let lex = english();
+        assert_eq!(lex.corrections("teh", 9), ["the", "tea"]);
+        assert_eq!(lex.corrections("thew", 9), ["the", "they", "then"]);
+        assert_eq!(lex.corrections("dont", 9), ["don't"]);
+        assert!(lex.corrections("the", 9).iter().all(|w| w != "the"));
     }
 
     #[test]

@@ -28,3 +28,4 @@ Thumbs.db
 /dist/arch/*.pkg.tar.*
 /dist/arch/*.csv
 /dist/arch/*.gguf
+/dist/arch/*.txt
