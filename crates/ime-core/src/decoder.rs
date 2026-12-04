@@ -333,13 +333,17 @@ impl RunCache {
                 continue;
             }
 
+            let prev = self.picks[k].as_ref().map(|p| p.text.clone());
             for end in (k + 1)..=(k + max_len).min(next_lock[k]) {
                 if end <= p {
                     continue;
                 }
                 let seg = &syls[k..end];
                 let prefix = lex.has_prefix(seg);
-                let entries = if prefix { lex.lookup(seg) } else { Vec::new() };
+                let mut entries = if prefix { lex.lookup(seg) } else { Vec::new() };
+                if let Some(prev) = &prev {
+                    apply_bigrams(&mut entries, |t| lex.bigram(prev, t));
+                }
                 let cost = match entries.first() {
                     Some(e) => Some(e.cost),
                     None if seg.len() == 1 => Some(cfg.unknown_syllable_cost),
@@ -410,6 +414,20 @@ fn is_better(cand: &Step, cur: Option<&Step>) -> bool {
         Some(b) => {
             cand.cost < b.cost - EPS || ((cand.cost - b.cost).abs() <= EPS && cand.count < b.count)
         }
+    }
+}
+
+fn apply_bigrams(entries: &mut [Entry], bonus: impl Fn(&str) -> f32) {
+    let mut changed = false;
+    for e in entries.iter_mut() {
+        let b = bonus(&e.text);
+        if b != 0.0 {
+            e.cost -= b;
+            changed = true;
+        }
+    }
+    if changed {
+        entries.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.text.cmp(&b.text)));
     }
 }
 
@@ -715,6 +733,7 @@ fn english_segment(s: &Span) -> Option<Segment> {
 mod tests {
     use super::*;
     use crate::lexicon::MemLexicon;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn zh_run(syls: &[&str]) -> Vec<Span> {
@@ -744,6 +763,17 @@ mod tests {
             pos = s.raw.end;
         }
         assert_eq!(pos, n, "segments do not cover the input");
+    }
+
+    #[test]
+    fn bigrams_pick_the_word_that_usually_follows() {
+        let base = lex("他\tㄊㄚ\t100\n再\tㄗㄞˋ\t60\n在\tㄗㄞˋ\t50\n");
+        let spans = zh_run(&["ㄊㄚ", "ㄗㄞˋ"]);
+        assert_eq!(texts(&decode(&spans, &base)), ["他", "再"]);
+        let learned = base.with_bigrams(HashMap::from([(("他".into(), "在".into()), 1.0)]));
+        let segs = decode(&spans, &learned);
+        assert_eq!(texts(&segs), ["他", "在"]);
+        assert_eq!(segs[1].alternatives[..2], ["在", "再"]);
     }
 
     struct Counting<'a> {

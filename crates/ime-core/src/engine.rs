@@ -73,6 +73,13 @@ pub enum Effect {
         to: String,
         record: bool,
     },
+    WordLearned {
+        ctx: CtxId,
+        program: String,
+        zhuyin: String,
+        text: String,
+        record: bool,
+    },
     Llm(LlmJob),
 }
 
@@ -92,6 +99,8 @@ struct CandMode {
 type WordEdit = (Range<usize>, String);
 
 const EN_CANDIDATES: usize = 26;
+const LEARN_MIN_CHARS: usize = 2;
+const LEARN_MAX_CHARS: usize = 6;
 const EN_LLM_VARIANTS: usize = 6;
 const EN_VARIANTS_PER_WORD: usize = 3;
 
@@ -152,6 +161,37 @@ impl CtxState {
             .map(|g| self.seg_text(g))
             .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_ascii()))
             .collect()
+    }
+
+    fn learned_words(&self, lex: &dyn Lexicon) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut flush = |run: &mut Vec<&Segment>| {
+            let text: String = run.iter().map(|g| g.text.as_str()).collect();
+            let syls: Vec<_> = run
+                .iter()
+                .flat_map(|g| g.syllables.iter().copied())
+                .collect();
+            let n = text.chars().count();
+            run.clear();
+            if !(LEARN_MIN_CHARS..=LEARN_MAX_CHARS).contains(&n)
+                || n != syls.len()
+                || lex.lookup(&syls).iter().any(|e| e.text == text)
+            {
+                return;
+            }
+            let zhuyin: Vec<String> = syls.iter().map(ToString::to_string).collect();
+            out.push((zhuyin.join(" "), text));
+        };
+        let mut run = Vec::new();
+        for g in &self.segments {
+            if g.kind == SegKind::Zh && !g.pending && g.locked {
+                run.push(g);
+            } else {
+                flush(&mut run);
+            }
+        }
+        flush(&mut run);
+        out
     }
 
     fn meta(&self) -> (String, bool) {
@@ -1145,10 +1185,20 @@ impl Engine {
             text.push_str(&e);
         }
         let words = s.words(&s.segments);
+        let learned = s.learned_words(&*self.lex);
         s.context.push_committed(&text);
         let (program, record) = s.meta();
         Self::clear(s);
         let mut acts = vec![];
+        for (zhuyin, word) in learned {
+            self.effects.push(Effect::WordLearned {
+                ctx,
+                program: program.clone(),
+                zhuyin,
+                text: word,
+                record,
+            });
+        }
         if !text.is_empty() {
             self.effects.push(Effect::Committed {
                 ctx,
@@ -1962,6 +2012,44 @@ mod tests {
             f,
             Effect::CandidateChosen { zhuyin, chosen, .. } if zhuyin == "ㄑㄧˋ" && chosen == "器"
         )));
+    }
+
+    fn learned(e: &mut Engine) -> Vec<(String, String)> {
+        e.take_effects()
+            .into_iter()
+            .filter_map(|f| match f {
+                Effect::WordLearned { zhuyin, text, .. } => Some((zhuyin, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn choosing_characters_that_form_a_new_word_learns_it() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Home);
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('3'));
+        e.take_effects();
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(
+            learned(&mut e),
+            [("ㄊㄧㄢ ㄑㄧˋ".to_string(), "添氣".to_string())]
+        );
+    }
+
+    #[test]
+    fn known_words_and_untouched_text_are_not_learned() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Enter);
+        assert!(learned(&mut e).is_empty());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Down);
+        press(&mut e, KeyEvent::char('1'));
+        named(&mut e, NamedKey::Enter);
+        assert!(learned(&mut e).is_empty());
     }
 
     #[test]

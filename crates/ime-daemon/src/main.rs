@@ -20,6 +20,7 @@ const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/en/words.sample.txt");
 
 const BOOST_SCALE: f32 = 0.5;
+const BIGRAM_SCALE: f32 = 1.0;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_EVERY: u32 = 20;
 const MAX_CONNECTIONS: usize = 32;
@@ -131,11 +132,25 @@ fn load_text(explicit: Option<&Path>, name: &str, fallback: &str) -> io::Result<
 }
 
 fn boosted(base: &MemLexicon, rec: &mut Recorder) -> MemLexicon {
-    match rec.lexicon_boost(BOOST_SCALE) {
+    let lex = match rec.lexicon_boost(BOOST_SCALE) {
         Ok(boost) => base.with_boost(boost),
         Err(e) => {
             log!("讀取個人詞頻失敗，暫不套用：{e}");
             base.clone()
+        }
+    };
+    let lex = match rec.bigram_boost(BIGRAM_SCALE) {
+        Ok(pairs) => lex.with_bigrams(pairs),
+        Err(e) => {
+            log!("讀取個人詞組搭配失敗，暫不套用：{e}");
+            lex
+        }
+    };
+    match rec.learned_words() {
+        Ok(words) => lex.with_user_words(&words),
+        Err(e) => {
+            log!("讀取自動學到的詞失敗，暫不套用：{e}");
+            lex
         }
     }
 }
@@ -308,6 +323,20 @@ fn to_event(eff: Effect) -> Option<(HistoryEvent, bool)> {
             HistoryEvent::AutoCorrectionReverted { program, from, to },
             record,
         ),
+        Effect::WordLearned {
+            program,
+            zhuyin,
+            text,
+            record,
+            ..
+        } => (
+            HistoryEvent::WordLearned {
+                program,
+                zhuyin,
+                text,
+            },
+            record,
+        ),
     })
 }
 
@@ -418,7 +447,9 @@ fn history_worker(
                 let Some((ev, record)) = to_event(eff) else {
                     continue;
                 };
+                let learned = matches!(ev, HistoryEvent::WordLearned { .. });
                 match rec.record(&ev, record) {
+                    Ok(true) if learned => since_refresh = REFRESH_EVERY,
                     Ok(true) => since_refresh += 1,
                     Ok(false) => {}
                     Err(e) => log!("寫入輸入紀錄失敗：{e}"),
@@ -568,6 +599,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ime_core::Lexicon;
     use ime_core::llm::LlmJob;
     use ime_protocol::{Action, KeyEvent, NamedKey, Response};
     use std::os::unix::net::UnixStream;
@@ -910,6 +942,42 @@ mod tests {
         assert_eq!(type_and_clear(&shared, 1, "e03"), "感");
         gate_tx.send(()).unwrap();
         wait_for(&shared, "e03", "敢");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn committed_word_pairs_become_bigrams() {
+        let dir = TempDir::new();
+        let mut rec = recorder_at(dir.0.join("h.log")).unwrap();
+        let ev = HistoryEvent::Committed {
+            program: "kate".into(),
+            words: vec!["你好".into(), "世界".into()],
+        };
+        rec.record(&ev, true).unwrap();
+        let base = MemLexicon::from_tsv(SAMPLE_LEX).unwrap();
+        let lex = boosted(&base, &mut rec);
+        assert!(lex.bigram("你好", "世界") > 0.0);
+        assert_eq!(lex.bigram("世界", "你好"), 0.0);
+    }
+
+    #[test]
+    fn learned_words_are_usable_right_after_learning() {
+        let (shared, _worker) = shared();
+        let dir = TempDir::new();
+        let path = dir.0.join("h.log");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, move || recorder_at(path), rx);
+        wait_for(&shared, "su3cl3", "你好");
+        tx.send(Effect::WordLearned {
+            ctx: 1,
+            program: "kate".into(),
+            zhuyin: "ㄋㄧˇ ㄏㄠˇ".into(),
+            text: "妳好".into(),
+            record: true,
+        })
+        .unwrap();
+        wait_for(&shared, "su3cl3", "妳好");
         drop(tx);
         h.join().unwrap();
     }
