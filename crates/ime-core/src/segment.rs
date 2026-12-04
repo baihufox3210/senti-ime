@@ -23,6 +23,7 @@ pub struct Span {
 pub struct Costs {
     pub zh_syllable: f32,
     pub zh_common: f32,
+    pub zh_typo: f32,
     pub zh_pending: f32,
     pub zh_unmapped: f32,
     pub en_dict_word: f32,
@@ -43,6 +44,7 @@ impl Default for Costs {
         Costs {
             zh_syllable: 1.0,
             zh_common: 0.8,
+            zh_typo: 2.5,
             zh_pending: 1.2,
             zh_unmapped: 50.0,
             en_dict_word: 0.9,
@@ -186,6 +188,83 @@ fn english_neighbour(
     en.contains(&word) && !chinese
 }
 
+const MAX_TYPO_KEYS: usize = 4;
+
+fn typo_fix(
+    raw: &[RawKey],
+    i: usize,
+    km: &dyn Keymap,
+    zh: &dyn Lexicon,
+    en: &EnglishLexicon,
+) -> Option<(usize, Syllable)> {
+    if i > 0 && raw[i - 1].ch.is_ascii_alphabetic() && raw[i - 1].hint != LangHint::Zh {
+        return None;
+    }
+    let sound = |c: char| matches!(km.map(c), Some(k) if !matches!(k, ZhuyinKey::Tone(_)));
+    let len = raw[i..]
+        .iter()
+        .take(MAX_TYPO_KEYS)
+        .take_while(|k| k.hint != LangHint::En && sound(k.ch))
+        .count();
+    let tone = raw.get(i + len)?;
+    if len == 0
+        || tone.ch == ' '
+        || tone.hint == LangHint::En
+        || !matches!(km.map(tone.ch), Some(ZhuyinKey::Tone(_)))
+    {
+        return None;
+    }
+    let end = i + len + 1;
+    if parse_syllable(raw, i, km).is_some_and(|(e, _)| e == end) {
+        return None;
+    }
+    let typed: Vec<char> = raw[i..i + len].iter().map(|k| k.ch).collect();
+    if en.contains(&typed.iter().collect::<String>()) {
+        return None;
+    }
+    let mut edits: Vec<(Vec<char>, f32)> = Vec::new();
+    for p in 0..len {
+        for c in km.neighbours(typed[p]).into_iter().filter(|&c| sound(c)) {
+            let mut v = typed.clone();
+            v[p] = c;
+            edits.push((v, 1.0));
+        }
+        if len > 1 {
+            let mut v = typed.clone();
+            v.remove(p);
+            edits.push((v, 1.0));
+        }
+        if p + 1 < len {
+            let mut v = typed.clone();
+            v.swap(p, p + 1);
+            edits.push((v, 0.5));
+        }
+    }
+    if len < MAX_TYPO_KEYS - 1 {
+        for p in 0..=len {
+            for c in km.keys().into_iter().filter(|&c| sound(c)) {
+                let mut v = typed.clone();
+                v.insert(p, c);
+                edits.push((v, 1.0));
+            }
+        }
+    }
+    edits
+        .into_iter()
+        .filter_map(|(mut keys, edit)| {
+            keys.push(tone.ch);
+            let fixed: Vec<RawKey> = keys.iter().map(|&ch| RawKey::new(ch)).collect();
+            let (e, syl) = parse_syllable(&fixed, 0, km)?;
+            if e != fixed.len() || syl.is_pending() {
+                return None;
+            }
+            let best = zh.lookup(&[syl]).first()?.cost;
+            Some((edit + best, syl))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, syl)| (end, syl))
+}
+
 fn toned_reach(raw: &[RawKey], start: usize, km: &dyn Keymap) -> Vec<bool> {
     let mut reach = vec![false; raw.len() - start + 1];
     reach[0] = true;
@@ -275,6 +354,10 @@ pub fn segment(
                 costs.zh_syllable
             };
             lat.relax(base, i, end, cost, || SpanKind::Zhuyin(syl));
+        }
+
+        if let Some((end, syl)) = typo_fix(raw, i, km, zh, en) {
+            lat.relax(base, i, end, costs.zh_typo, || SpanKind::Zhuyin(syl));
         }
 
         if k.ch == ' ' {
@@ -505,6 +588,26 @@ mod tests {
         for number in ["2024", "1984", "100", "3"] {
             assert_eq!(run(number), vec![number], "{number}");
         }
+    }
+
+    #[test]
+    fn invalid_syllables_before_a_tone_key_are_fixed() {
+        let zh = MemLexicon::from_tsv("你\tㄋㄧˇ\t900\n好\tㄏㄠˇ\t800\n").unwrap();
+        let en = EnglishLexicon::from_list("ps\n").unwrap();
+        let run = |k: &str| {
+            texts(&segment(
+                &keys(k, LangHint::Auto),
+                &Dachen,
+                &zh,
+                &en,
+                &Costs::default(),
+            ))
+        };
+        assert_eq!(run("s3"), vec!["ㄋㄧˇ"]);
+        assert_eq!(run("us3"), vec!["ㄋㄧˇ"]);
+        assert_eq!(run("cl3"), vec!["ㄏㄠˇ"]);
+        assert_eq!(run("ps4").concat(), "ps4");
+        assert_eq!(run("s ").concat(), "s ");
     }
 
     #[test]

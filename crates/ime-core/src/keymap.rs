@@ -11,6 +11,42 @@ pub enum ZhuyinKey {
 pub trait Keymap: Send + Sync {
     fn map(&self, ch: char) -> Option<ZhuyinKey>;
     fn name(&self) -> &'static str;
+
+    fn neighbours(&self, _ch: char) -> Vec<char> {
+        Vec::new()
+    }
+
+    fn keys(&self) -> Vec<char> {
+        Vec::new()
+    }
+}
+
+const QWERTY: [&str; 4] = ["1234567890-", "qwertyuiop", "asdfghjkl;", "zxcvbnm,./"];
+
+fn qwerty_neighbours(ch: char) -> Vec<char> {
+    let rows: Vec<Vec<char>> = QWERTY.iter().map(|r| r.chars().collect()).collect();
+    let Some((r, i)) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(r, row)| row.iter().position(|&c| c == ch).map(|i| (r, i)))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut take = |r: usize, i: Option<usize>| {
+        if let Some(&c) = i.and_then(|i| rows.get(r)?.get(i)) {
+            out.push(c);
+        }
+    };
+    take(r, i.checked_sub(1));
+    take(r, Some(i + 1));
+    if r > 0 {
+        take(r - 1, Some(i));
+        take(r - 1, Some(i + 1));
+    }
+    take(r + 1, i.checked_sub(1));
+    take(r + 1, Some(i));
+    out
 }
 
 pub struct Dachen;
@@ -67,6 +103,14 @@ impl Keymap for Dachen {
 
     fn map(&self, ch: char) -> Option<ZhuyinKey> {
         DACHEN.iter().find(|(k, _)| *k == ch).map(|&(_, key)| key)
+    }
+
+    fn neighbours(&self, ch: char) -> Vec<char> {
+        qwerty_neighbours(ch)
+    }
+
+    fn keys(&self) -> Vec<char> {
+        DACHEN.iter().map(|&(k, _)| k).collect()
     }
 }
 
@@ -144,6 +188,17 @@ mod tests {
             .collect();
         tones.sort_unstable();
         assert_eq!(tones, Tone::ALL.to_vec());
+    }
+
+    #[test]
+    fn neighbours_follow_the_staggered_qwerty_layout() {
+        let mut s = Dachen.neighbours('s');
+        s.sort_unstable();
+        assert_eq!(s, ['a', 'd', 'e', 'w', 'x', 'z']);
+        let mut q = Dachen.neighbours('q');
+        q.sort_unstable();
+        assert_eq!(q, ['1', '2', 'a', 'w']);
+        assert!(Dachen.neighbours('A').is_empty());
     }
 
     #[test]
