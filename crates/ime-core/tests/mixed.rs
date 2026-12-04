@@ -15,7 +15,7 @@ const CTX: CtxId = 1;
 fn convert(keys: &str) -> String {
     let lex = MemLexicon::from_tsv(LEX).unwrap();
     let en = EnglishLexicon::from_list(EN).unwrap();
-    let spans = segment(&raw_from_str(keys), &Dachen, &en, &Costs::default());
+    let spans = segment(&raw_from_str(keys), &Dachen, &lex, &en, &Costs::default());
     decode(&spans, &lex)
         .iter()
         .map(|s| s.text.as_str())

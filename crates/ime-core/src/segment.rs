@@ -1,5 +1,5 @@
 use crate::keymap::{Keymap, ZhuyinKey};
-use crate::lexicon::EnglishLexicon;
+use crate::lexicon::{EnglishLexicon, Lexicon};
 use crate::punct;
 use crate::syllable::Syllable;
 use crate::{LangHint, RawKey};
@@ -22,6 +22,7 @@ pub struct Span {
 #[derive(Debug, Clone)]
 pub struct Costs {
     pub zh_syllable: f32,
+    pub zh_common: f32,
     pub zh_pending: f32,
     pub zh_unmapped: f32,
     pub en_dict_word: f32,
@@ -40,6 +41,7 @@ impl Default for Costs {
     fn default() -> Self {
         Costs {
             zh_syllable: 1.0,
+            zh_common: 0.8,
             zh_pending: 1.2,
             zh_unmapped: 50.0,
             en_dict_word: 0.9,
@@ -151,6 +153,30 @@ impl Lattice {
     }
 }
 
+fn english_neighbour(
+    raw: &[RawKey],
+    km: &dyn Keymap,
+    zh: &dyn Lexicon,
+    en: &EnglishLexicon,
+    before: &Option<SpanKind>,
+    end: usize,
+) -> bool {
+    if matches!(before, Some(SpanKind::English(w)) if w.chars().any(|c| c.is_ascii_alphabetic())) {
+        return true;
+    }
+    let len = raw[end..]
+        .iter()
+        .take_while(|k| k.ch.is_ascii_alphabetic() || k.ch == '\'')
+        .count();
+    if len == 0 {
+        return false;
+    }
+    let word: String = raw[end..end + len].iter().map(|k| k.ch).collect();
+    let chinese = parse_syllable(raw, end, km)
+        .is_some_and(|(e, syl)| e >= end + len && zh.is_common_syllable(&syl));
+    en.is_common(&word) && !chinese
+}
+
 fn is_better(cand: &State, cur: Option<&State>) -> bool {
     match cur {
         None => true,
@@ -195,7 +221,13 @@ fn parse_syllable(raw: &[RawKey], start: usize, km: &dyn Keymap) -> Option<(usiz
     }
 }
 
-pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Costs) -> Vec<Span> {
+pub fn segment(
+    raw: &[RawKey],
+    km: &dyn Keymap,
+    zh: &dyn Lexicon,
+    en: &EnglishLexicon,
+    costs: &Costs,
+) -> Vec<Span> {
     let n = raw.len();
     let mut lat = Lattice::new(n);
 
@@ -210,6 +242,10 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
         {
             let cost = if syl.is_pending() {
                 costs.zh_pending
+            } else if zh.is_common_syllable(&syl)
+                && !english_neighbour(raw, km, zh, en, &lat.back[i], end)
+            {
+                costs.zh_common
             } else {
                 costs.zh_syllable
             };
@@ -284,13 +320,14 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
 mod tests {
     use super::*;
     use crate::keymap::Dachen;
+    use crate::lexicon::MemLexicon;
 
     fn keys(s: &str, hint: LangHint) -> Vec<RawKey> {
         s.chars().map(|ch| RawKey { ch, hint }).collect()
     }
 
     fn seg(raw: &[RawKey], en: &EnglishLexicon) -> Vec<Span> {
-        segment(raw, &Dachen, en, &Costs::default())
+        segment(raw, &Dachen, &MemLexicon::default(), en, &Costs::default())
     }
 
     fn texts(spans: &[Span]) -> Vec<String> {
@@ -375,6 +412,43 @@ mod tests {
             let spans = seg(&keys(input, LangHint::Auto), &none());
             assert_eq!(texts(&spans), vec![want], "{input:?}");
         }
+    }
+
+    #[test]
+    fn common_chinese_syllables_beat_common_english_words() {
+        let zh = MemLexicon::from_tsv("音\tㄧㄣ\t300\n").unwrap();
+        let en = EnglishLexicon::from_list("up\ngo\n").unwrap();
+        let run = |keys_: &str| {
+            texts(&segment(
+                &keys(keys_, LangHint::Auto),
+                &Dachen,
+                &zh,
+                &en,
+                &Costs::default(),
+            ))
+        };
+        assert_eq!(run("up "), vec!["ㄧㄣ"]);
+        assert_eq!(run("go "), vec!["go", " "]);
+    }
+
+    #[test]
+    fn english_neighbours_keep_ambiguous_words_english() {
+        let zh = MemLexicon::from_tsv("音\tㄧㄣ\t300\n喔\tㄛ\t300\n").unwrap();
+        let en = EnglishLexicon::from_list("up\ni\nlove\nyou\ngive\nto\ndate\n").unwrap();
+        let run = |keys_: &str| {
+            texts(&segment(
+                &keys(keys_, LangHint::Auto),
+                &Dachen,
+                &zh,
+                &en,
+                &Costs::default(),
+            ))
+            .concat()
+        };
+        assert_eq!(run("give up"), "give up");
+        assert_eq!(run("i love you"), "i love you");
+        assert_eq!(run("up to date"), "up to date");
+        assert_eq!(run("up "), "ㄧㄣ");
     }
 
     #[test]

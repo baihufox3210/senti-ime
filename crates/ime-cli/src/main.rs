@@ -53,7 +53,13 @@ impl Ime {
     }
 
     fn spans(&self, keys: &str) -> Vec<Span> {
-        segment(&raw_from_str(keys), &Dachen, &self.en, &self.cfg.costs)
+        segment(
+            &raw_from_str(keys),
+            &Dachen,
+            &self.lex,
+            &self.en,
+            &self.cfg.costs,
+        )
     }
 
     fn decoder(&self) -> Decoder {

@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 const PENDING_PENALTY: f32 = 0.3;
+const COMMON_CHAR_FREQ: f64 = 100.0;
 const FREQ_ERR: &str = "頻率必須是大於 0 的有限數字";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +84,10 @@ pub trait Lexicon: Send + Sync {
     fn has_prefix(&self, _syls: &[Syllable]) -> bool {
         true
     }
+
+    fn is_common_syllable(&self, _syl: &Syllable) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -90,6 +95,7 @@ pub struct MemLexicon {
     map: Arc<HashMap<Box<[Syllable]>, Vec<Entry>>>,
     prefixes: Arc<HashSet<Box<[Syllable]>>>,
     max_len: usize,
+    common: Arc<HashSet<Syllable>>,
     boost: HashMap<String, f32>,
 }
 
@@ -110,9 +116,16 @@ impl MemLexicon {
         let mut map: HashMap<Box<[Syllable]>, Vec<Entry>> = HashMap::new();
         let mut prefixes: HashSet<Box<[Syllable]>> = HashSet::new();
         let mut max_len = 0;
+        let mut common = HashSet::new();
 
         for ((syls, text), freq) in counts {
             max_len = max_len.max(syls.len());
+            if let [y] = *syls
+                && freq >= COMMON_CHAR_FREQ
+                && text.chars().count() == 1
+            {
+                common.insert(y);
+            }
             for i in 1..=syls.len() {
                 prefixes.insert(syls[..i].into());
             }
@@ -126,6 +139,7 @@ impl MemLexicon {
             map: Arc::new(map),
             prefixes: Arc::new(prefixes),
             max_len,
+            common: Arc::new(common),
             boost: HashMap::new(),
         }
     }
@@ -209,6 +223,10 @@ impl Lexicon for MemLexicon {
             buf[n - 1] = last.with_tone(t);
             self.prefixes.contains(buf.as_slice())
         })
+    }
+
+    fn is_common_syllable(&self, syl: &Syllable) -> bool {
+        self.common.contains(syl)
     }
 }
 
@@ -561,6 +579,15 @@ mod tests {
         assert_eq!(lex.corrections("thew", 9), ["the", "they", "then"]);
         assert_eq!(lex.corrections("dont", 9), ["don't"]);
         assert!(lex.corrections("the", 9).iter().all(|w| w != "the"));
+    }
+
+    #[test]
+    fn common_syllables_need_a_frequent_single_character() {
+        let lex =
+            MemLexicon::from_tsv("音\tㄧㄣ\t300\n塞\tㄙㄟ\t1\n因為\tㄧㄣ ㄨㄟˋ\t500\n").unwrap();
+        assert!(lex.is_common_syllable(&syl("ㄧㄣˉ")));
+        assert!(!lex.is_common_syllable(&syl("ㄙㄟˉ")));
+        assert!(!lex.is_common_syllable(&syl("ㄨㄟˋ")));
     }
 
     #[test]

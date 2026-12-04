@@ -896,7 +896,7 @@ impl Engine {
         en: &EnglishLexicon,
         costs: &Costs,
     ) {
-        let spans = segment(&s.raw, km, en, costs);
+        let spans = segment(&s.raw, km, lex, en, costs);
         let locks = s.locks(true);
         let mut segs = s.decoder.decode(&spans, lex, &locks);
         let mut before = s.context.text().to_string();
