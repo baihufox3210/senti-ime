@@ -19,6 +19,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo check --workspace --locked --features ime-daemon/llama
+      - run: scripts/fetch_lexicon.sh "$RUNNER_TEMP/senti-ime"
+      - run: cargo run --release --locked -q -p ime-cli -- eval eval/cases.tsv
+        env:
+          IME_LEXICON: ${{ runner.temp }}/senti-ime/lexicon.tsv
+          IME_ENGLISH: ${{ runner.temp }}/senti-ime/english.txt
 
   audit:
     runs-on: ubuntu-latest
