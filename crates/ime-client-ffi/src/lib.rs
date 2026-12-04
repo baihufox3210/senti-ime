@@ -7,6 +7,7 @@ use ime_protocol::{
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
@@ -323,46 +324,58 @@ unsafe fn text(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 unsafe fn client<'a>(c: *mut ImeClient) -> Option<&'a mut ImeClient> {
     unsafe { c.as_mut() }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_new(endpoint: *const c_char) -> *mut ImeClient {
-    let endpoint = if endpoint.is_null() {
-        paths::ipc_endpoint()
-    } else {
-        unsafe { text(endpoint) }
-    };
-    Box::into_raw(Box::new(ImeClient::new(endpoint)))
+    guard(std::ptr::null_mut(), || {
+        let endpoint = if endpoint.is_null() {
+            paths::ipc_endpoint()
+        } else {
+            unsafe { text(endpoint) }
+        };
+        Box::into_raw(Box::new(ImeClient::new(endpoint)))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_free(c: *mut ImeClient) {
-    if !c.is_null() {
-        drop(unsafe { Box::from_raw(c) });
-    }
+    guard((), || {
+        if !c.is_null() {
+            drop(unsafe { Box::from_raw(c) });
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_fd(c: *mut ImeClient) -> c_int {
-    let Some(c) = (unsafe { client(c) }) else {
-        return -1;
-    };
-    c.connect(None);
-    c.raw_fd()
+    guard(-1, || {
+        let Some(c) = (unsafe { client(c) }) else {
+            return -1;
+        };
+        c.connect(None);
+        c.raw_fd()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_current_fd(c: *mut ImeClient) -> c_int {
-    unsafe { client(c) }.map_or(-1, |c| c.raw_fd())
+    guard(-1, || unsafe { client(c) }.map_or(-1, |c| c.raw_fd()))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_client_read_ready(c: *mut ImeClient) {
-    if let Some(c) = unsafe { client(c) } {
-        c.read_ready();
-    }
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.read_ready();
+        }
+    })
 }
 
 fn send(c: *mut ImeClient, ctx: CtxId, msg: ShellMsg) -> c_int {
@@ -379,23 +392,25 @@ pub unsafe extern "C" fn ime_focus_in(
     program: *const c_char,
     caps: u32,
 ) -> c_int {
-    let program = unsafe { text(program) };
-    send(c, ctx, ShellMsg::FocusIn { ctx, program, caps })
+    guard(0, || {
+        let program = unsafe { text(program) };
+        send(c, ctx, ShellMsg::FocusIn { ctx, program, caps })
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_focus_out(c: *mut ImeClient, ctx: u64) -> c_int {
-    send(c, ctx, ShellMsg::FocusOut { ctx })
+    guard(0, || send(c, ctx, ShellMsg::FocusOut { ctx }))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_reset(c: *mut ImeClient, ctx: u64) -> c_int {
-    send(c, ctx, ShellMsg::Reset { ctx })
+    guard(0, || send(c, ctx, ShellMsg::Reset { ctx }))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_destroy(c: *mut ImeClient, ctx: u64) -> c_int {
-    send(c, ctx, ShellMsg::Destroy { ctx })
+    guard(0, || send(c, ctx, ShellMsg::Destroy { ctx }))
 }
 
 #[unsafe(no_mangle)]
@@ -405,8 +420,10 @@ pub unsafe extern "C" fn ime_surrounding(
     text: *const c_char,
     cursor: u32,
 ) -> c_int {
-    let text = unsafe { self::text(text) };
-    send(c, ctx, ShellMsg::Surrounding { ctx, text, cursor })
+    guard(0, || {
+        let text = unsafe { self::text(text) };
+        send(c, ctx, ShellMsg::Surrounding { ctx, text, cursor })
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -417,15 +434,17 @@ pub unsafe extern "C" fn ime_key(
     named: u32,
     mods: u32,
 ) -> c_int {
-    let Ok(named) = NamedKey::try_from(named) else {
-        return 0;
-    };
-    let key = KeyEvent {
-        ch: char::from_u32(unicode).filter(|&ch| ch != '\0'),
-        named,
-        mods,
-    };
-    send(c, ctx, ShellMsg::Key { ctx, key })
+    guard(0, || {
+        let Ok(named) = NamedKey::try_from(named) else {
+            return 0;
+        };
+        let key = KeyEvent {
+            ch: char::from_u32(unicode).filter(|&ch| ch != '\0'),
+            named,
+            mods,
+        };
+        send(c, ctx, ShellMsg::Key { ctx, key })
+    })
 }
 
 fn admin_done(c: *mut ImeClient, req: AdminReq) -> c_int {
@@ -443,10 +462,10 @@ fn admin_done(c: *mut ImeClient, req: AdminReq) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_admin_error(c: *mut ImeClient) -> *const c_char {
-    match unsafe { client(c) } {
+    guard(c"".as_ptr(), || match unsafe { client(c) } {
         Some(c) => c.last_error.as_ptr(),
         None => c"".as_ptr(),
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -456,38 +475,42 @@ pub unsafe extern "C" fn ime_admin_list(
     user: *mut c_void,
     total: *mut u32,
 ) -> c_int {
-    let Some(c) = (unsafe { client(c) }) else {
-        return 0;
-    };
-    let msg = match c.admin(AdminReq::ListWords) {
-        Ok(AdminReply::Words { total: n, words }) => {
-            if let Some(t) = unsafe { total.as_mut() } {
-                *t = n;
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else {
+            return 0;
+        };
+        let msg = match c.admin(AdminReq::ListWords) {
+            Ok(AdminReply::Words { total: n, words }) => {
+                if let Some(t) = unsafe { total.as_mut() } {
+                    *t = n;
+                }
+                for WordInfo {
+                    zhuyin,
+                    text,
+                    count,
+                    manual,
+                } in words
+                {
+                    let z = CString::new(zhuyin.replace('\0', "")).unwrap_or_default();
+                    let t = CString::new(text.replace('\0', "")).unwrap_or_default();
+                    f(user, z.as_ptr(), t.as_ptr(), count, c_int::from(manual));
+                }
+                return 1;
             }
-            for WordInfo {
-                zhuyin,
-                text,
-                count,
-                manual,
-            } in words
-            {
-                let z = CString::new(zhuyin.replace('\0', "")).unwrap_or_default();
-                let t = CString::new(text.replace('\0', "")).unwrap_or_default();
-                f(user, z.as_ptr(), t.as_ptr(), count, c_int::from(manual));
-            }
-            return 1;
-        }
-        Ok(AdminReply::Error(msg)) | Err(msg) => msg,
-        Ok(AdminReply::Done) => "輸入法服務回應了非預期的內容".to_string(),
-    };
-    c.last_error = CString::new(msg.replace('\0', "")).unwrap_or_default();
-    0
+            Ok(AdminReply::Error(msg)) | Err(msg) => msg,
+            Ok(AdminReply::Done) => "輸入法服務回應了非預期的內容".to_string(),
+        };
+        c.last_error = CString::new(msg.replace('\0', "")).unwrap_or_default();
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_admin_forget(c: *mut ImeClient, text: *const c_char) -> c_int {
-    let text = unsafe { self::text(text) };
-    admin_done(c, AdminReq::ForgetWord { text })
+    guard(0, || {
+        let text = unsafe { self::text(text) };
+        admin_done(c, AdminReq::ForgetWord { text })
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -496,19 +519,21 @@ pub unsafe extern "C" fn ime_admin_add(
     zhuyin: *const c_char,
     text: *const c_char,
 ) -> c_int {
-    let zhuyin = unsafe { self::text(zhuyin) };
-    let text = unsafe { self::text(text) };
-    admin_done(c, AdminReq::AddWord { zhuyin, text })
+    guard(0, || {
+        let zhuyin = unsafe { self::text(zhuyin) };
+        let text = unsafe { self::text(text) };
+        admin_done(c, AdminReq::AddWord { zhuyin, text })
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_admin_forget_learned(c: *mut ImeClient) -> c_int {
-    admin_done(c, AdminReq::ForgetLearned)
+    guard(0, || admin_done(c, AdminReq::ForgetLearned))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_admin_clear_history(c: *mut ImeClient) -> c_int {
-    admin_done(c, AdminReq::ClearHistory)
+    guard(0, || admin_done(c, AdminReq::ClearHistory))
 }
 
 #[unsafe(no_mangle)]
@@ -517,41 +542,43 @@ pub unsafe extern "C" fn ime_client_drain(
     f: ImeActionFn,
     user: *mut c_void,
 ) -> usize {
-    let Some(c) = (unsafe { client(c) }) else {
-        return 0;
-    };
-    let actions = c.take_actions();
-    let emit = |kind: u32, ctx: u64, text: &str, value: u32| {
-        let s = CString::new(text.replace('\0', "")).unwrap_or_default();
-        let a = ImeAction {
-            kind,
-            ctx,
-            text: s.as_ptr(),
-            value,
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else {
+            return 0;
         };
-        f(user, &a);
-    };
-    let n = actions.len();
-    for (ctx, a) in actions {
-        match a {
-            Action::Commit(t) => emit(IME_ACT_COMMIT, ctx, &t, 0),
-            Action::Preedit { segments, cursor } => {
-                emit(IME_ACT_PREEDIT_BEGIN, ctx, "", cursor);
-                for s in segments {
-                    emit(IME_ACT_PREEDIT_SEG, ctx, &s.text, s.style);
+        let actions = c.take_actions();
+        let emit = |kind: u32, ctx: u64, text: &str, value: u32| {
+            let s = CString::new(text.replace('\0', "")).unwrap_or_default();
+            let a = ImeAction {
+                kind,
+                ctx,
+                text: s.as_ptr(),
+                value,
+            };
+            f(user, &a);
+        };
+        let n = actions.len();
+        for (ctx, a) in actions {
+            match a {
+                Action::Commit(t) => emit(IME_ACT_COMMIT, ctx, &t, 0),
+                Action::Preedit { segments, cursor } => {
+                    emit(IME_ACT_PREEDIT_BEGIN, ctx, "", cursor);
+                    for s in segments {
+                        emit(IME_ACT_PREEDIT_SEG, ctx, &s.text, s.style);
+                    }
+                    emit(IME_ACT_PREEDIT_END, ctx, "", 0);
                 }
-                emit(IME_ACT_PREEDIT_END, ctx, "", 0);
-            }
-            Action::Candidates { items, selected } => {
-                emit(IME_ACT_CANDS_BEGIN, ctx, "", selected);
-                for item in items {
-                    emit(IME_ACT_CAND, ctx, &item, 0);
+                Action::Candidates { items, selected } => {
+                    emit(IME_ACT_CANDS_BEGIN, ctx, "", selected);
+                    for item in items {
+                        emit(IME_ACT_CAND, ctx, &item, 0);
+                    }
+                    emit(IME_ACT_CANDS_END, ctx, "", 0);
                 }
-                emit(IME_ACT_CANDS_END, ctx, "", 0);
             }
         }
-    }
-    n
+        n
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -562,6 +589,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn guard_turns_panic_into_default() {
+        assert_eq!(guard(7, || -> i32 { panic!("boom") }), 7);
+        assert_eq!(guard(7, || 3), 3);
+    }
 
     struct Dir(PathBuf);
 
