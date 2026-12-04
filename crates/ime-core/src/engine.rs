@@ -824,11 +824,14 @@ impl Engine {
                 return eat(self.render(ctx));
             }
             (NamedKey::Left, _) => {
-                cm.selected = cm.selected.saturating_sub(1);
+                cm.selected = (cm.selected / page).saturating_sub(1) * page;
                 return eat(self.render(ctx));
             }
             (NamedKey::Right, _) => {
-                cm.selected = (cm.selected + 1).min(last);
+                let next = (cm.selected / page + 1) * page;
+                if next <= last {
+                    cm.selected = next;
+                }
                 return eat(self.render(ctx));
             }
             (NamedKey::Enter, _) | (NamedKey::None, Some(' ')) => {
@@ -2063,24 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn left_and_right_move_the_candidate_highlight() {
-        let mut e = engine_with(LEX_WORD, EngineConfig::default());
-        type_str(&mut e, "wu0 fu4");
-        let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_selected(&r), 0);
-        let r = named(&mut e, NamedKey::Right);
-        assert_eq!(candidate_selected(&r), 1);
-        let r = named(&mut e, NamedKey::Right);
-        assert_eq!(candidate_selected(&r), 2);
-        let r = named(&mut e, NamedKey::Right);
-        assert_eq!(candidate_selected(&r), 2);
-        let r = named(&mut e, NamedKey::Left);
-        assert_eq!(candidate_selected(&r), 1);
-        assert_eq!(e.ctxs[&CTX].cursor, e.ctxs[&CTX].raw.len());
-    }
-
-    #[test]
-    fn left_and_right_cross_pages_without_paging_keys() {
+    fn left_and_right_switch_candidate_pages() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Down);
@@ -2092,12 +2078,20 @@ mod tests {
                 cost: 0.0,
             })
             .collect();
-        e.ctxs.get_mut(&CTX).unwrap().cand = Some(CandMode { items, selected: 8 });
+        e.ctxs.get_mut(&CTX).unwrap().cand = Some(CandMode { items, selected: 4 });
         let r = named(&mut e, NamedKey::Right);
         assert_eq!(candidate_selected(&r), 9);
-        assert_eq!(candidate_items(&r).len(), 20);
+        let r = named(&mut e, NamedKey::Right);
+        assert_eq!(candidate_selected(&r), 18);
+        let r = named(&mut e, NamedKey::Right);
+        assert_eq!(candidate_selected(&r), 18);
         let r = named(&mut e, NamedKey::Left);
-        assert_eq!(candidate_selected(&r), 8);
+        assert_eq!(candidate_selected(&r), 9);
+        let r = named(&mut e, NamedKey::Left);
+        assert_eq!(candidate_selected(&r), 0);
+        let r = named(&mut e, NamedKey::Left);
+        assert_eq!(candidate_selected(&r), 0);
+        assert_eq!(e.ctxs[&CTX].cursor, e.ctxs[&CTX].raw.len());
     }
 
     #[test]
