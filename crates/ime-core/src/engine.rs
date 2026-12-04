@@ -1,5 +1,6 @@
 use crate::context::ContextBuffer;
 use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
+use crate::english;
 use crate::keymap::Keymap;
 use crate::lexicon::{EnglishLexicon, Lexicon};
 use crate::llm::{LlmJob, LlmResult};
@@ -89,6 +90,10 @@ struct CandMode {
 }
 
 type WordEdit = (Range<usize>, String);
+
+const EN_CANDIDATES: usize = 26;
+const EN_LLM_VARIANTS: usize = 6;
+const EN_VARIANTS_PER_WORD: usize = 3;
 
 #[derive(Debug, Clone)]
 struct AutoEdit {
@@ -326,6 +331,34 @@ impl CtxState {
             .find(|sp| sp.end == self.cursor)
             .or_else(|| self.zh_spans().find(|sp| sp.start == self.cursor))
             .map(|sp| sp.end)
+    }
+
+    fn en_word_at_cursor(&self) -> Option<&Segment> {
+        let word =
+            |g: &&Segment| g.kind == SegKind::En && g.text.chars().any(|c| c.is_ascii_alphabetic());
+        self.segments
+            .iter()
+            .filter(word)
+            .find(|g| g.raw.end == self.cursor)
+            .or_else(|| {
+                self.segments
+                    .iter()
+                    .filter(word)
+                    .find(|g| g.raw.start == self.cursor)
+            })
+    }
+
+    fn pending_letter_run(&self) -> Option<Range<usize>> {
+        let g = self.segments.iter().find(|g| g.raw.end == self.cursor)?;
+        if g.kind != SegKind::Zh || !g.pending || g.locked {
+            return None;
+        }
+        let letter = |k: &RawKey| k.ch.is_ascii_alphabetic() && k.hint != LangHint::Zh;
+        let start = self.raw[..self.cursor]
+            .iter()
+            .rposition(|k| !letter(k))
+            .map_or(0, |p| p + 1);
+        (start < self.cursor).then_some(start..self.cursor)
     }
 
     fn zhuyin_of(&self, r: &Range<usize>) -> String {
@@ -656,15 +689,37 @@ impl Engine {
         eat(self.changed(ctx))
     }
 
-    fn cands_at_cursor(s: &CtxState, lex: &dyn Lexicon) -> Vec<Candidate> {
-        s.cand_anchor()
-            .map(|end| s.decoder.candidates_ending_at(&s.spans, lex, end))
-            .unwrap_or_default()
+    fn cands_at_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
+        let english = |raw: Range<usize>, items: Vec<String>| {
+            items.into_iter().map(move |text| Candidate {
+                text,
+                raw: raw.clone(),
+                syllables: 0,
+                cost: 0.0,
+            })
+        };
+        if let Some(g) = s.en_word_at_cursor() {
+            let items = std::iter::once(g.text.clone())
+                .chain(english::alternatives(&g.text, en, EN_CANDIDATES))
+                .collect();
+            return english(g.raw.clone(), items).collect();
+        }
+        let Some(end) = s.cand_anchor() else {
+            return Vec::new();
+        };
+        let zh = s.decoder.candidates_ending_at(&s.spans, lex, end);
+        let Some(run) = s.pending_letter_run() else {
+            return zh;
+        };
+        let word: String = s.raw[run.clone()].iter().map(|k| k.ch).collect();
+        english(run, english::alternatives(&word, en, EN_CANDIDATES))
+            .chain(zh)
+            .collect()
     }
 
     fn open_cands(&mut self, ctx: CtxId) -> Vec<Action> {
         let s = self.ctxs.get_mut(&ctx).unwrap();
-        let items = Self::cands_at_cursor(s, &*self.lex);
+        let items = Self::cands_at_cursor(s, &*self.lex, &self.en);
         if !items.is_empty() {
             s.cand = Some(CandMode { items, selected: 0 });
         }
@@ -706,7 +761,7 @@ impl Engine {
                 } else {
                     s.next_stop()
                 };
-                let items = Self::cands_at_cursor(s, &*self.lex);
+                let items = Self::cands_at_cursor(s, &*self.lex, &self.en);
                 s.cand = (!items.is_empty()).then_some(CandMode { items, selected: 0 });
                 return eat(self.render(ctx));
             }
@@ -724,6 +779,11 @@ impl Engine {
             return eat(vec![]);
         };
         let (range, text) = s.bind_into_word(&c);
+        if c.syllables == 0 && !s.segments.iter().any(|g| g.raw == range) {
+            for k in &mut s.raw[range.clone()] {
+                k.hint = LangHint::En;
+            }
+        }
         s.clear_overlapping(&range, false);
         s.overrides.insert(
             (range.start, range.end),
@@ -736,14 +796,16 @@ impl Engine {
         s.cand = None;
         s.last_auto = None;
         let zhuyin = s.zhuyin_of(&c.raw);
-        let (program, record) = s.meta();
-        self.effects.push(Effect::CandidateChosen {
-            ctx,
-            program,
-            zhuyin,
-            chosen: c.text,
-            record,
-        });
+        if !zhuyin.is_empty() {
+            let (program, record) = s.meta();
+            self.effects.push(Effect::CandidateChosen {
+                ctx,
+                program,
+                zhuyin,
+                chosen: c.text,
+                record,
+            });
+        }
         eat(self.changed(ctx))
     }
 
@@ -793,7 +855,7 @@ impl Engine {
         s.ghost = None;
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
         if self.cfg.enable_llm && s.record() && !s.raw.is_empty() {
-            let job = Self::make_job(ctx, s, &*self.lex, self.cfg.max_llm_candidates);
+            let job = Self::make_job(ctx, s, &*self.lex, &self.en, self.cfg.max_llm_candidates);
             self.effects.push(Effect::Llm(job));
         }
         self.render(ctx)
@@ -809,12 +871,18 @@ impl Engine {
         let spans = segment(&s.raw, km, en, costs);
         let locks = s.locks(true);
         let mut segs = s.decoder.decode(&spans, lex, &locks);
+        let mut before = s.context.text().to_string();
         for g in &mut segs {
             if let Some(o) = s.overrides.get(&(g.raw.start, g.raw.end)) {
                 g.text = o.text.clone();
                 g.locked = o.locked;
                 g.auto_corrected = o.auto;
+            } else if g.kind == SegKind::En
+                && let Some(t) = english::auto_case(&g.text, &before)
+            {
+                g.text = t;
             }
+            before.push_str(&s.seg_text(g));
         }
         s.segments = segs;
 
@@ -833,7 +901,7 @@ impl Engine {
         s.spans = spans;
 
         if s.cand.is_some() {
-            let items = Self::cands_at_cursor(s, lex);
+            let items = Self::cands_at_cursor(s, lex, en);
             match &mut s.cand {
                 Some(c) if !items.is_empty() => {
                     c.selected = c.selected.min(items.len() - 1);
@@ -844,7 +912,13 @@ impl Engine {
         }
     }
 
-    fn make_job(ctx: CtxId, s: &mut CtxState, lex: &dyn Lexicon, max: usize) -> LlmJob {
+    fn make_job(
+        ctx: CtxId,
+        s: &mut CtxState,
+        lex: &dyn Lexicon,
+        en: &EnglishLexicon,
+        max: usize,
+    ) -> LlmJob {
         let mut candidates = vec![s.text()];
         let mut job_alts = vec![None];
         if max > 1 {
@@ -876,6 +950,31 @@ impl Engine {
                         .map(|g| (g.raw.clone(), g.text.clone()))
                         .collect(),
                 ));
+            }
+            let base: Vec<String> = s.segments.iter().map(|g| s.seg_text(g)).collect();
+            let mut added = 0;
+            for (i, g) in s.segments.iter().enumerate().rev() {
+                let word = !g.text.is_empty()
+                    && g.text.chars().all(|c| c.is_ascii_alphabetic() || c == '\'');
+                if g.kind != SegKind::En
+                    || !word
+                    || g.locked
+                    || g.auto_corrected
+                    || g.raw.end >= s.raw.len()
+                {
+                    continue;
+                }
+                for alt in english::contextual(&g.text, en, EN_VARIANTS_PER_WORD) {
+                    let mut parts = base.clone();
+                    parts[i] = alt.clone();
+                    let text = parts.concat();
+                    if added >= EN_LLM_VARIANTS || candidates.contains(&text) {
+                        continue;
+                    }
+                    candidates.push(text);
+                    job_alts.push(Some(vec![(g.raw.clone(), alt)]));
+                    added += 1;
+                }
             }
         }
         s.job_alts = job_alts;
@@ -1113,6 +1212,20 @@ mod tests {
 
     fn engine() -> Engine {
         engine_with(LEX, EngineConfig::default())
+    }
+
+    const EN: &str =
+        "the\t100\ntea\t5\nhelp\t50\nhello\t30\ngo\t90\nwent\t60\ni\t200\nlove\t40\nyou\t150\n";
+
+    fn engine_en() -> Engine {
+        let mut e = Engine::new(
+            Box::new(Dachen),
+            lex(LEX),
+            Arc::new(EnglishLexicon::from_list(EN).unwrap()),
+            EngineConfig::default(),
+        );
+        focus(&mut e, 0);
+        e
     }
 
     fn focus(e: &mut Engine, caps: u32) {
@@ -1554,6 +1667,120 @@ mod tests {
                 _ => None,
             })
             .expect("沒有 Candidates")
+    }
+
+    #[test]
+    fn down_on_an_english_word_lists_corrections_and_completions() {
+        let mut e = engine_en();
+        type_str(&mut e, "teh");
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["teh", "the", "tea"]);
+    }
+
+    #[test]
+    fn down_on_a_pending_syllable_also_offers_english_completions() {
+        let mut e = engine_en();
+        type_str(&mut e, "hel");
+        let r = named(&mut e, NamedKey::Down);
+        let items = candidate_items(&r);
+        assert_eq!(items[..2], ["help", "hello"]);
+        assert!(items.len() > 2, "中文候選應排在英文後面：{items:?}");
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(e.composition(CTX), "hello");
+        assert_eq!(segment_texts(&e), ["hello"]);
+    }
+
+    #[test]
+    fn choosing_an_english_candidate_replaces_the_word_without_recording_it() {
+        let mut e = engine_en();
+        type_str(&mut e, "teh");
+        named(&mut e, NamedKey::Down);
+        e.take_effects();
+        press(&mut e, KeyEvent::char('2'));
+        assert_eq!(e.composition(CTX), "the");
+        assert!(
+            !e.take_effects()
+                .iter()
+                .any(|f| matches!(f, Effect::CandidateChosen { .. }))
+        );
+        type_str(&mut e, " go");
+        assert_eq!(e.composition(CTX), "the go");
+    }
+
+    #[test]
+    fn english_candidates_include_completions_forms_and_keep_case() {
+        let mut e = engine_en();
+        type_str(&mut e, "Teh");
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["Teh", "The", "Tea"]);
+        named(&mut e, NamedKey::Escape);
+        named(&mut e, NamedKey::Escape);
+        type_str(&mut e, "went");
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r), ["went", "go"]);
+    }
+
+    #[test]
+    fn pronoun_i_and_sentence_starts_are_capitalized() {
+        let mut e = engine_en();
+        type_str(&mut e, "i love you");
+        assert_eq!(e.composition(CTX), "I love you");
+        named(&mut e, NamedKey::Escape);
+        type_str(&mut e, "su3cl3>the");
+        assert_eq!(e.composition(CTX), "你好。The");
+        named(&mut e, NamedKey::Escape);
+        type_str(&mut e, "su3cl3the");
+        assert_eq!(e.composition(CTX), "你好the");
+    }
+
+    #[test]
+    fn committed_context_starts_a_sentence() {
+        let mut e = engine_en();
+        e.handle(ShellMsg::Surrounding {
+            ctx: CTX,
+            text: "Done. ".into(),
+            cursor: 6,
+        });
+        type_str(&mut e, "the");
+        assert_eq!(e.composition(CTX), "The");
+    }
+
+    #[test]
+    fn llm_can_switch_a_finished_english_word_and_backspace_reverts_it() {
+        let mut e = engine_en();
+        type_str(&mut e, "went the");
+        let job = last_job(&mut e);
+        let best = job.candidates.iter().position(|c| c == "go the");
+        assert!(best.is_some(), "應有 go 的候選：{:?}", job.candidates);
+        let res = LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        assert_eq!(e.composition(CTX), "go the");
+        assert!(e.ctxs[&CTX].segments[0].auto_corrected);
+        named(&mut e, NamedKey::Backspace);
+        assert_eq!(e.composition(CTX), "went the");
+    }
+
+    #[test]
+    fn the_word_being_typed_is_not_sent_for_english_variants() {
+        let mut e = engine_en();
+        type_str(&mut e, "the went");
+        let job = last_job(&mut e);
+        assert!(
+            !job.candidates.iter().any(|c| c.ends_with("go")),
+            "{:?}",
+            job.candidates
+        );
+    }
+
+    #[test]
+    fn chinese_candidates_win_when_the_cursor_ends_a_syllable() {
+        let mut e = engine_en();
+        type_str(&mut e, "su3");
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r)[0], "你");
     }
 
     #[test]

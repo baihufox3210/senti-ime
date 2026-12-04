@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use ime_core::decoder::{Decoder, SegKind, Segment};
 use ime_core::segment::{Span, segment};
-use ime_core::{Dachen, EngineConfig, EnglishLexicon, MemLexicon, raw_from_str};
+use ime_core::{Dachen, EngineConfig, EnglishLexicon, MemLexicon, english, raw_from_str};
 
 const SAMPLE_LEX: &str = include_str!("../../../data/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/english.sample.txt");
@@ -94,13 +94,18 @@ fn decode(ime: &Ime, args: &[String]) -> CliResult<ExitCode> {
             };
             let zhuyin: Vec<String> = s.syllables.iter().map(ToString::to_string).collect();
             let pending = if s.pending { " 未完成" } else { "" };
+            let alts = match s.kind {
+                SegKind::Zh => s.alternatives.clone(),
+                SegKind::En if s.text.trim().is_empty() => Vec::new(),
+                SegKind::En => english::alternatives(&s.text, &ime.en, 5),
+            };
             writeln!(
                 out,
                 "  [{kind}{pending}] {:?} raw={:?} {} 候選={:?}",
                 s.text,
                 s.raw,
                 zhuyin.join(" "),
-                &s.alternatives[..s.alternatives.len().min(5)],
+                &alts[..alts.len().min(5)],
             )?;
         }
     }
