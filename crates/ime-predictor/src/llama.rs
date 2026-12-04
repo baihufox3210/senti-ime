@@ -1,4 +1,4 @@
-use crate::{LanguageModel, trim_prediction};
+use crate::{LanguageModel, drop_partial_word, trim_prediction};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -321,10 +321,14 @@ impl LanguageModel for LlamaModel {
                 break;
             }
             confidence += log_prob(&logits, tok).unwrap_or(f32::NEG_INFINITY);
+            let piece = vocab.token_to_piece(tok, false, None);
             if confidence < floor {
+                if piece.first().is_some_and(|b| b.is_ascii_alphanumeric()) {
+                    drop_partial_word(&mut out);
+                }
                 break;
             }
-            bytes.extend(vocab.token_to_piece(tok, false, None));
+            bytes.extend(piece);
             let text = valid_utf8(&bytes);
             let trimmed = trim_prediction(text, max_chars);
             if trimmed.as_deref() != Some(text) && !text.trim().is_empty() {
@@ -332,9 +336,7 @@ impl LanguageModel for LlamaModel {
                 break;
             }
             out = text.to_string();
-            if out.chars().count() >= max_chars
-                || self.decode(SCRATCH, pos, &[tok], |_| true).is_none()
-            {
+            if self.decode(SCRATCH, pos, &[tok], |_| true).is_none() {
                 break;
             }
             logits = self.ctx.get_logits_ith(0).to_vec();
@@ -461,6 +463,47 @@ mod tests {
         assert_eq!(m.predict("這個", 8, 0.3), None);
         let strict = m.predict("新年快", 8, 0.3);
         assert!(strict.is_some(), "{strict:?}");
+    }
+
+    #[test]
+    #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
+    fn real_model_fixes_english_word_choice_in_context() {
+        let mut p =
+            crate::Predictor::new(Box::new(real_model()), crate::PredictorConfig::default());
+        let cases: &[(&[&str], Option<usize>)] = &[
+            (
+                &[
+                    "I go to school yesterday",
+                    "I went to school yesterday",
+                    "I going to school yesterday",
+                ],
+                Some(1),
+            ),
+            (
+                &["their is a cat", "there is a cat", "they're is a cat"],
+                Some(1),
+            ),
+            (&["He is taller then me", "He is taller than me"], Some(1)),
+            (
+                &[
+                    "I went to school yesterday",
+                    "I go to school yesterday",
+                    "I going to school yesterday",
+                ],
+                None,
+            ),
+            (&["I love you", "I loved you", "I loves you"], None),
+        ];
+        for (cands, want) in cases {
+            let job = ime_core::llm::LlmJob {
+                ctx: 1,
+                generation: 1,
+                context: String::new(),
+                candidates: strings(cands),
+                want_prediction: false,
+            };
+            assert_eq!(p.run(&job).best, *want, "{cands:?}");
+        }
     }
 
     #[test]

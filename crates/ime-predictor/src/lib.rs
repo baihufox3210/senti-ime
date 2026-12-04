@@ -52,15 +52,34 @@ impl Default for PredictorConfig {
 const STOP_AFTER: &[char] = &['。', '！', '？', '!', '?', '…'];
 const STOP_BEFORE: &[char] = &['\n', '\r', '，', '、', '；', '：', ',', ';', ':'];
 
-pub fn trim_prediction(raw: &str, max_chars: usize) -> Option<String> {
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '\''
+}
+
+pub fn drop_partial_word(text: &mut String) {
+    let keep = text.trim_end_matches(is_word_char).len();
+    text.truncate(keep);
+}
+
+pub fn trim_prediction(raw: &str, max_units: usize) -> Option<String> {
     let mut out = String::new();
+    let mut units = 0;
+    let mut in_word = false;
     for (i, c) in raw.chars().enumerate() {
-        if i >= max_chars || (c.is_control() && c != '\n' && c != '\r') {
+        if c.is_control() && c != '\n' && c != '\r' {
             break;
         }
         if STOP_BEFORE.contains(&c) && (i > 0 || c == '\n' || c == '\r') {
             break;
         }
+        let word = is_word_char(c);
+        if !c.is_whitespace() && !(word && in_word) {
+            units += 1;
+        }
+        if units > max_units {
+            break;
+        }
+        in_word = word;
         out.push(c);
         if STOP_AFTER.contains(&c) {
             break;
@@ -126,6 +145,7 @@ impl Predictor {
                     )?;
                     trim_prediction(&raw, self.cfg.ghost_max_chars)
                 })
+                .map(|g| g.trim_end().to_string())
                 .filter(|g| g.chars().any(char::is_alphanumeric))
         } else {
             None
@@ -518,10 +538,49 @@ mod tests {
             ("  ", 8, None),
             ("abc\u{0}def", 8, Some("abc")),
             ("任何", 0, None),
+            (" know how are you", 2, Some(" know how ")),
+            (" questions about it", 1, Some(" questions ")),
+            ("你好 hello world", 3, Some("你好 hello ")),
+            (" don't know", 1, Some(" don't ")),
         ];
         for (raw, n, want) in cases {
             assert_eq!(trim_prediction(raw, n).as_deref(), want, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn drop_partial_word_removes_only_trailing_latin_letters() {
+        for (raw, want) in [
+            (" know ho", " know "),
+            (" questio", " "),
+            ("你好", "你好"),
+            ("it's", ""),
+        ] {
+            let mut s = raw.to_string();
+            drop_partial_word(&mut s);
+            assert_eq!(s, want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn ghost_trailing_spaces_are_trimmed() {
+        let mut j = job(&["I don't"]);
+        j.want_prediction = true;
+        assert_eq!(
+            fake(&[], Some(" know how are")).run(&j).ghost.as_deref(),
+            Some(" know how are")
+        );
+        let mut p = Predictor::new(
+            Box::new(FakeModel {
+                prefer: vec![],
+                ghost: Some(" know how are you".into()),
+            }),
+            PredictorConfig {
+                ghost_max_chars: 2,
+                ..PredictorConfig::default()
+            },
+        );
+        assert_eq!(p.run(&j).ghost.as_deref(), Some(" know how"));
     }
 
     #[test]
