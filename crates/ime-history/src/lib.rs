@@ -62,6 +62,11 @@ pub enum HistoryEvent {
         from: String,
         to: String,
     },
+    WordLearned {
+        program: String,
+        zhuyin: String,
+        text: String,
+    },
 }
 
 impl HistoryEvent {
@@ -70,7 +75,8 @@ impl HistoryEvent {
             HistoryEvent::Committed { program, .. }
             | HistoryEvent::CandidateChosen { program, .. }
             | HistoryEvent::LangToggled { program, .. }
-            | HistoryEvent::AutoCorrectionReverted { program, .. } => program,
+            | HistoryEvent::AutoCorrectionReverted { program, .. }
+            | HistoryEvent::WordLearned { program, .. } => program,
         }
     }
 
@@ -99,6 +105,11 @@ impl HistoryEvent {
             HistoryEvent::AutoCorrectionReverted { program, from, to } => {
                 ("revert", program, from, to.as_str())
             }
+            HistoryEvent::WordLearned {
+                program,
+                zhuyin,
+                text,
+            } => ("learn", program, zhuyin, text.as_str()),
         };
         format!("{ts}\t{kind}\t{}\t{}\t{}", esc(program), esc(a), esc(b))
     }
@@ -139,6 +150,11 @@ impl HistoryEvent {
                 program,
                 from: a,
                 to: b,
+            },
+            "learn" => HistoryEvent::WordLearned {
+                program,
+                zhuyin: a,
+                text: b,
             },
             _ => return None,
         };
@@ -210,6 +226,8 @@ impl Default for BoostWeights {
 struct Counts {
     chosen: HashMap<String, u32>,
     committed: HashMap<String, u32>,
+    pairs: HashMap<(String, String), u32>,
+    learned: HashMap<(String, String), u32>,
 }
 
 impl Counts {
@@ -218,9 +236,26 @@ impl Counts {
             HistoryEvent::CandidateChosen { chosen, .. } if !chosen.is_empty() => {
                 *self.chosen.entry(chosen.clone()).or_default() += 1;
             }
+            HistoryEvent::WordLearned { zhuyin, text, .. }
+                if !zhuyin.is_empty() && !text.is_empty() =>
+            {
+                *self
+                    .learned
+                    .entry((zhuyin.clone(), text.clone()))
+                    .or_default() += 1;
+            }
             HistoryEvent::Committed { words, .. } => {
                 for w in words.iter().filter(|w| !w.is_empty()) {
                     *self.committed.entry(w.clone()).or_default() += 1;
+                }
+                for pair in words
+                    .windows(2)
+                    .filter(|p| !p[0].is_empty() && !p[1].is_empty())
+                {
+                    *self
+                        .pairs
+                        .entry((pair[0].clone(), pair[1].clone()))
+                        .or_default() += 1;
                 }
             }
             _ => {}
@@ -295,6 +330,26 @@ impl Recorder {
             .into_iter()
             .map(|(w, c)| (w, c.ln_1p() * scale))
             .collect())
+    }
+
+    pub fn bigram_boost(&mut self, scale: f32) -> io::Result<HashMap<(String, String), f32>> {
+        Ok(self
+            .counts()?
+            .pairs
+            .iter()
+            .map(|(pair, &n)| (pair.clone(), (n as f32).ln_1p() * scale))
+            .collect())
+    }
+
+    pub fn learned_words(&mut self) -> io::Result<Vec<(String, String, u32)>> {
+        let mut out: Vec<(String, String, u32)> = self
+            .counts()?
+            .learned
+            .iter()
+            .map(|((z, t), &n)| (z.clone(), t.clone(), n))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     pub fn wipe(&mut self) -> io::Result<()> {
@@ -1267,5 +1322,40 @@ mod tests {
         assert_eq!(store.limit, MIN_FILE_BYTES);
         store.set_size_limit(u64::MAX);
         assert_eq!(store.limit, MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn bigram_boost_counts_adjacent_committed_words() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        r.record(&committed(&["他", "在家"]), true).unwrap();
+        r.record(&committed(&["他", "在家", "看書"]), true).unwrap();
+        let b = r.bigram_boost(1.0).unwrap();
+        assert!((b[&("他".into(), "在家".into())] - 2f32.ln_1p()).abs() < 1e-6);
+        assert!((b[&("在家".into(), "看書".into())] - 1f32.ln_1p()).abs() < 1e-6);
+        assert!(!b.contains_key(&("他".into(), "看書".into())));
+        let mut reopened = recorder(&dir);
+        assert_eq!(reopened.bigram_boost(1.0).unwrap(), b);
+    }
+
+    #[test]
+    fn learned_words_round_trip_and_are_counted() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        let learn = |text: &str| HistoryEvent::WordLearned {
+            program: "kate".into(),
+            zhuyin: "ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ".into(),
+            text: text.into(),
+        };
+        r.record(&learn("王小明"), true).unwrap();
+        r.record(&learn("王小明"), true).unwrap();
+        r.record(&learn("王曉明"), false).unwrap();
+        let want = vec![("ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ".to_string(), "王小明".to_string(), 2)];
+        assert_eq!(r.learned_words().unwrap(), want);
+        assert_eq!(recorder(&dir).learned_words().unwrap(), want);
+        assert_eq!(
+            HistoryEvent::decode(&learn("王小明").encode(7)),
+            Some((7, learn("王小明")))
+        );
     }
 }
