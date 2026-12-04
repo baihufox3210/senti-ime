@@ -151,11 +151,6 @@ impl Lattice {
     }
 }
 
-fn in_word_apostrophe(raw: &[RawKey], j: usize) -> bool {
-    let letter = |k: &RawKey| k.ch.is_ascii_alphabetic() && k.hint != LangHint::Zh;
-    raw[j].ch == '\'' && j > 0 && letter(&raw[j - 1]) && raw.get(j + 1).is_some_and(letter)
-}
-
 fn is_better(cand: &State, cur: Option<&State>) -> bool {
     match cur {
         None => true,
@@ -228,10 +223,14 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
             continue;
         }
 
-        if k.hint != LangHint::En
-            && let Some(p) = punct::fullwidth(k.ch)
-        {
-            lat.relax(base, i, i + 1, costs.punct, || SpanKind::English(p.into()));
+        if !k.ch.is_ascii() {
+            let shown = match k.hint {
+                LangHint::En => punct::halfwidth(k.ch).unwrap_or(k.ch),
+                _ => k.ch,
+            };
+            lat.relax(base, i, i + 1, costs.punct, || {
+                SpanKind::English(shown.to_string())
+            });
             continue;
         }
 
@@ -253,11 +252,9 @@ pub fn segment(raw: &[RawKey], km: &dyn Keymap, en: &EnglishLexicon, costs: &Cos
         for j in i..n {
             let kj = raw[j];
             if kj.ch == ' '
+                || !kj.ch.is_ascii()
                 || kj.hint == LangHint::Zh
                 || chars == costs.max_en_word
-                || (kj.hint != LangHint::En
-                    && punct::fullwidth(kj.ch).is_some()
-                    && !in_word_apostrophe(raw, j))
             {
                 break;
             }
@@ -327,7 +324,7 @@ mod tests {
 
     #[test]
     fn punctuation_becomes_its_own_fullwidth_span() {
-        let raw = keys("su3<cl3>", LangHint::Auto);
+        let raw = keys("su3，cl3。", LangHint::Auto);
         let spans = seg(&raw, &none());
         assert_eq!(texts(&spans), vec!["ㄋㄧˇ", "，", "ㄏㄠˇ", "。"]);
         assert_covers(&spans, raw.len());
@@ -335,7 +332,7 @@ mod tests {
 
     #[test]
     fn punctuation_splits_english_words() {
-        let raw = keys("hello!", LangHint::Auto);
+        let raw = keys("hello！", LangHint::Auto);
         let spans = seg(&raw, &none());
         assert_eq!(texts(&spans), vec!["hello", "！"]);
     }
@@ -348,9 +345,15 @@ mod tests {
     }
 
     #[test]
-    fn apostrophe_after_zhuyin_is_still_punctuation() {
-        let raw = keys("su3'cl3", LangHint::Auto);
-        assert_eq!(texts(&seg(&raw, &none())), vec!["ㄋㄧˇ", "、", "ㄏㄠˇ"]);
+    fn plain_symbol_keys_stay_halfwidth() {
+        let raw = keys("hello? it's [x]", LangHint::Auto);
+        assert_eq!(texts(&seg(&raw, &none())).concat(), "hello? it's [x]");
+    }
+
+    #[test]
+    fn forced_english_turns_fullwidth_punctuation_back_to_halfwidth() {
+        let raw = keys("，？", LangHint::En);
+        assert_eq!(texts(&seg(&raw, &none())), vec![",", "?"]);
     }
 
     #[test]

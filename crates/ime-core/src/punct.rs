@@ -1,36 +1,66 @@
-const FULLWIDTH: &[(char, &str)] = &[
-    ('<', "，"),
-    ('>', "。"),
-    ('?', "？"),
-    ('!', "！"),
-    (':', "："),
-    ('"', "；"),
-    ('\'', "、"),
-    ('[', "「"),
-    (']', "」"),
-    ('{', "『"),
-    ('}', "』"),
-    ('(', "（"),
-    (')', "）"),
-    ('~', "～"),
-];
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
-pub fn fullwidth(ch: char) -> Option<&'static str> {
-    FULLWIDTH.iter().find(|(k, _)| *k == ch).map(|&(_, p)| p)
+const TABLE: &str = include_str!("../../../data/zh/punctuation.txt");
+
+#[derive(Default)]
+struct Table {
+    full: HashMap<char, char>,
+    half: HashMap<char, char>,
+}
+
+impl Table {
+    fn parse(src: &str) -> Self {
+        let mut t = Table::default();
+        for line in src.lines() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut cols = line.split('\t').map(|c| c.chars());
+            if let (Some(mut k), Some(mut v)) = (cols.next(), cols.next())
+                && let (Some(key), None, Some(out), None) = (k.next(), k.next(), v.next(), v.next())
+            {
+                t.full.insert(key, out);
+                t.half.insert(out, key);
+            }
+        }
+        t
+    }
+}
+
+fn table() -> &'static Table {
+    static CELL: OnceLock<Table> = OnceLock::new();
+    CELL.get_or_init(|| Table::parse(TABLE))
+}
+
+pub fn fullwidth(key: char) -> Option<char> {
+    table().full.get(&key).copied()
+}
+
+pub fn halfwidth(p: char) -> Option<char> {
+    table().half.get(&p).copied()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keymap::{Dachen, Keymap};
 
     #[test]
-    fn maps_common_punctuation() {
-        assert_eq!(fullwidth('<'), Some("，"));
-        assert_eq!(fullwidth('>'), Some("。"));
-        assert_eq!(fullwidth('?'), Some("？"));
-        assert_eq!(fullwidth('\''), Some("、"));
-        assert_eq!(fullwidth('['), Some("「"));
+    fn maps_ctrl_keys_like_microsoft_bopomofo() {
+        assert_eq!(fullwidth(','), Some('，'));
+        assert_eq!(fullwidth('.'), Some('。'));
+        assert_eq!(fullwidth('\''), Some('、'));
+        assert_eq!(fullwidth('['), Some('「'));
+        assert_eq!(fullwidth('?'), Some('？'));
+        assert_eq!(fullwidth('!'), Some('！'));
+    }
+
+    #[test]
+    fn halfwidth_reverses_fullwidth() {
+        for (&k, &v) in &table().full {
+            assert_eq!(halfwidth(v), Some(k));
+        }
+        assert_eq!(halfwidth('你'), None);
     }
 
     #[test]
@@ -41,18 +71,16 @@ mod tests {
     }
 
     #[test]
-    fn no_punctuation_key_is_a_zhuyin_key() {
-        for &(k, _) in FULLWIDTH {
-            assert_eq!(Dachen.map(k), None, "{k:?} collides with dachen");
-        }
+    fn table_maps_ascii_keys_to_distinct_non_ascii_symbols() {
+        let t = Table::parse(TABLE);
+        assert!(t.full.len() >= 15);
+        assert_eq!(t.full.len(), t.half.len());
+        assert!(t.full.iter().all(|(k, v)| k.is_ascii() && !v.is_ascii()));
     }
 
     #[test]
-    fn keys_are_unique() {
-        let mut keys: Vec<char> = FULLWIDTH.iter().map(|&(k, _)| k).collect();
-        let n = keys.len();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), n);
+    fn parse_skips_comments_blank_and_malformed_lines() {
+        let t = Table::parse("# c\n\n,\t，\nxy\tz\n.\n");
+        assert_eq!(t.full, HashMap::from([(',', '，')]));
     }
 }
