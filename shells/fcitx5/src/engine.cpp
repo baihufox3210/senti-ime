@@ -15,6 +15,26 @@
 namespace {
 
 constexpr int kPageSize = 9;
+constexpr int kMinCandidateColumns = 6;
+
+int displayColumns(const std::string &s) {
+    int cols = 0;
+    for (size_t i = 0; i < s.size();) {
+        auto c = static_cast<unsigned char>(s[i]);
+        size_t len = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        cols += len > 1 ? 2 : 1;
+        i += len;
+    }
+    return cols;
+}
+
+std::string padToColumns(const std::string &s) {
+    std::string out = s;
+    for (int cols = displayColumns(out); cols < kMinCandidateColumns; cols += 2) {
+        out += "　";
+    }
+    return out;
+}
 
 uint32_t namedKey(fcitx::KeySym s) {
     switch (s) {
@@ -270,17 +290,25 @@ void SentiImeEngine::onAction(void *user, const ImeAction *a) {
 
     case IME_ACT_CANDS_END:
         if (self->cands_.empty()) {
+            ic->inputPanel().setAuxUp(fcitx::Text());
             ic->inputPanel().setCandidateList(nullptr);
         } else {
+            const int total = static_cast<int>(self->cands_.size());
+            const int sel = std::clamp(static_cast<int>(self->candSel_), 0, total - 1);
+            const int pages = (total + kPageSize - 1) / kPageSize;
+            const int base = sel / kPageSize * kPageSize;
+            const int n = std::min(total - base, kPageSize);
+
             auto list = std::make_unique<fcitx::CommonCandidateList>();
             list->setPageSize(kPageSize);
             list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
             list->setLabels({"1. ", "2. ", "3. ", "4. ", "5. ", "6. ", "7. ", "8. ", "9. "});
-            int n = static_cast<int>(std::min<size_t>(self->cands_.size(), kPageSize));
             for (int i = 0; i < n; ++i) {
-                list->append<SentiCandidate>(self, self->cands_[i], i);
+                list->append<SentiCandidate>(self, padToColumns(self->cands_[base + i]), i);
             }
-            list->setGlobalCursorIndex(std::min(static_cast<int>(self->candSel_), n - 1));
+            list->setGlobalCursorIndex(sel - base);
+            ic->inputPanel().setAuxUp(
+                fcitx::Text("第 " + std::to_string(sel / kPageSize + 1) + "/" + std::to_string(pages) + " 頁"));
             ic->inputPanel().setCandidateList(std::move(list));
         }
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);

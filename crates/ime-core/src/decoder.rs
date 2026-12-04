@@ -125,14 +125,15 @@ impl Decoder {
         let max_len = lex.max_word_len().min(syls.len());
 
         let mut out: Vec<Candidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for len in (1..=max_len).rev() {
             let seg = &syls[..len];
             if !lex.has_prefix(seg) {
                 continue;
             }
             let raw = spans[i].start..spans[i + len - 1].end;
-            for e in lex.lookup(seg).into_iter().take(self.cfg.max_alternatives) {
-                if !out.iter().any(|c| c.text == e.text) {
+            for e in lex.lookup(seg) {
+                if seen.insert(e.text.clone()) {
                     out.push(Candidate {
                         text: e.text,
                         raw: raw.clone(),
@@ -172,14 +173,11 @@ impl Decoder {
         let max_len = lex.max_word_len().min(m);
 
         let mut out: Vec<Candidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for len in (1..=max_len).rev() {
             let raw = spans[j + 1 - len].start..spans[j].end;
-            for e in lex
-                .lookup(&syls[m - len..])
-                .into_iter()
-                .take(self.cfg.max_alternatives)
-            {
-                if !out.iter().any(|c| c.text == e.text) {
+            for e in lex.lookup(&syls[m - len..]) {
+                if seen.insert(e.text.clone()) {
                     out.push(Candidate {
                         text: e.text,
                         raw: raw.clone(),
@@ -1124,6 +1122,33 @@ mod tests {
             got,
             vec![("甲乙", 2, 0..2), ("甲", 1, 0..1), ("假", 1, 0..1)]
         );
+    }
+
+    #[test]
+    fn rare_homophones_beyond_the_top_nine_are_still_candidates() {
+        let mut src = String::new();
+        for c in ["儀", "姨", "怡", "疑", "移", "宜", "遺", "咦", "一"] {
+            src += &format!("{c}\tㄧˊ\t100\n");
+        }
+        src += "誼\tㄧˊ\t0.5\n";
+        let lex = lex(&src);
+        let spans = zh_run(&["ㄧˊ"]);
+        let dec = Decoder::default();
+
+        let at: Vec<String> = dec
+            .candidates_at(&spans, &lex, 0)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert!(at.contains(&"誼".to_string()), "{at:?}");
+
+        let ending: Vec<String> = dec
+            .candidates_ending_at(&spans, &lex, 1)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert!(ending.contains(&"誼".to_string()), "{ending:?}");
+        assert_eq!(ending.len(), 10);
     }
 
     #[test]

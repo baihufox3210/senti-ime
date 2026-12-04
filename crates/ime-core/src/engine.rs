@@ -823,14 +823,12 @@ impl Engine {
                 cm.selected = (cm.selected / page).saturating_sub(1) * page;
                 return eat(self.render(ctx));
             }
-            (NamedKey::Left | NamedKey::Right, _) => {
-                s.cursor = if key.named == NamedKey::Left {
-                    s.prev_stop()
-                } else {
-                    s.next_stop()
-                };
-                let items = Self::cands_at_cursor(s, &*self.lex, &self.en);
-                s.cand = (!items.is_empty()).then_some(CandMode { items, selected: 0 });
+            (NamedKey::Left, _) => {
+                cm.selected = cm.selected.saturating_sub(1);
+                return eat(self.render(ctx));
+            }
+            (NamedKey::Right, _) => {
+                cm.selected = (cm.selected + 1).min(last);
                 return eat(self.render(ctx));
             }
             (NamedKey::Enter, _) | (NamedKey::None, Some(' ')) => {
@@ -1150,21 +1148,11 @@ impl Engine {
                 style: style::GHOST,
             });
         }
-        let page = self.cfg.page_size.max(1);
         let cands = match &s.cand {
-            Some(c) => {
-                let base = c.selected / page * page;
-                Action::Candidates {
-                    items: c
-                        .items
-                        .iter()
-                        .skip(base)
-                        .take(page)
-                        .map(|x| x.text.clone())
-                        .collect(),
-                    selected: (c.selected - base) as u32,
-                }
-            }
+            Some(c) => Action::Candidates {
+                items: c.items.iter().map(|x| x.text.clone()).collect(),
+                selected: c.selected as u32,
+            },
             None => Action::Candidates {
                 items: vec![],
                 selected: 0,
@@ -2064,15 +2052,52 @@ mod tests {
         assert_eq!(e.ctxs[&CTX].cursor, e.ctxs[&CTX].raw.len());
     }
 
+    fn candidate_selected(r: &Response) -> u32 {
+        r.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Candidates { selected, .. } => Some(*selected),
+                _ => None,
+            })
+            .expect("沒有 Candidates")
+    }
+
     #[test]
-    fn candidate_window_follows_cursor_with_arrows() {
+    fn left_and_right_move_the_candidate_highlight() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_selected(&r), 0);
+        let r = named(&mut e, NamedKey::Right);
+        assert_eq!(candidate_selected(&r), 1);
+        let r = named(&mut e, NamedKey::Right);
+        assert_eq!(candidate_selected(&r), 2);
+        let r = named(&mut e, NamedKey::Right);
+        assert_eq!(candidate_selected(&r), 2);
+        let r = named(&mut e, NamedKey::Left);
+        assert_eq!(candidate_selected(&r), 1);
+        assert_eq!(e.ctxs[&CTX].cursor, e.ctxs[&CTX].raw.len());
+    }
+
+    #[test]
+    fn left_and_right_cross_pages_without_paging_keys() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Down);
+        let items: Vec<Candidate> = (0..20)
+            .map(|i| Candidate {
+                text: format!("字{i}"),
+                raw: 0..2,
+                syllables: 1,
+                cost: 0.0,
+            })
+            .collect();
+        e.ctxs.get_mut(&CTX).unwrap().cand = Some(CandMode { items, selected: 8 });
+        let r = named(&mut e, NamedKey::Right);
+        assert_eq!(candidate_selected(&r), 9);
+        assert_eq!(candidate_items(&r).len(), 20);
         let r = named(&mut e, NamedKey::Left);
-        assert_eq!(candidate_items(&r), ["氣", "器"]);
-        let r = named(&mut e, NamedKey::Left);
-        assert_eq!(candidate_items(&r), ["天氣", "天", "添"]);
+        assert_eq!(candidate_selected(&r), 8);
     }
 
     #[test]
