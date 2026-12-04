@@ -1,0 +1,29 @@
+# 評估集：按鍵<TAB>期望文字（大千鍵盤，使用完整詞庫，不含語言模型）
+# 用法：IME_LEXICON=... IME_ENGLISH=... ime-cli eval eval/cases.tsv
+su3cl3	你好
+ji394su3	我愛你
+rup wu0 wu0 fu4cp3cl3	今天天氣很好
+vu,4vu,4	謝謝
+y94ru04	再見
+5j/ jp6	中文
+gj bj4z83	輸入法
+ji3vu;3t z04	我想吃飯
+su3y94e04a87	你在幹嗎
+w8 g4ji32k7q/6u.3	他是我的朋友
+rup wu0 vu04y94ru32u03	今天現在幾點
+ji3ap7u4fu3fm4vm,6vul4	我們一起去學校
+vu,4vu,4su32k71; a;6	謝謝你的幫忙
+ji3vu3cj0 283y4	我喜歡打字
+w96j0 	台灣
+w961o3g4	台北市
+2u04sl3	電腦
+ru4gj4	技術
+5j4up gj bj4z83	注音輸入法
+hellosu3cl3	hello你好
+su3cl3 world	你好 world
+hello world	hello world
+I go to school	I go to school
+I likequ/6eji3	I like蘋果
+ji3u.3 apple	我有 apple
+email1u04a83	email編碼
+ji3m/4 Linux	我用 Linux
