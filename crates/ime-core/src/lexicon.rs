@@ -4,6 +4,8 @@ use std::fmt;
 use std::sync::Arc;
 
 const PENDING_PENALTY: f32 = 0.3;
+const FUZZY_TONE_PENALTY: f32 = 6.0;
+const NEUTRAL_TONE_PENALTY: f32 = 2.0;
 const COMMON_CHAR_FREQ: f64 = 100.0;
 const FREQ_ERR: &str = "頻率必須是大於 0 的有限數字";
 
@@ -26,6 +28,12 @@ impl fmt::Display for LexiconError {
 }
 
 impl std::error::Error for LexiconError {}
+
+type Syllables = Box<[Syllable]>;
+
+fn toneless(syls: &[Syllable]) -> Syllables {
+    syls.iter().map(|s| Syllable { tone: None, ..*s }).collect()
+}
 
 fn bad(line: usize, reason: &'static str) -> LexiconError {
     LexiconError { line, reason }
@@ -93,6 +101,7 @@ pub trait Lexicon: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct MemLexicon {
     map: Arc<HashMap<Box<[Syllable]>, Vec<Entry>>>,
+    variants: Arc<HashMap<Syllables, Vec<Syllables>>>,
     prefixes: Arc<HashSet<Box<[Syllable]>>>,
     max_len: usize,
     common: Arc<HashSet<Syllable>>,
@@ -127,7 +136,7 @@ impl MemLexicon {
                 common.insert(y);
             }
             for i in 1..=syls.len() {
-                prefixes.insert(syls[..i].into());
+                prefixes.insert(toneless(&syls[..i]));
             }
             let cost = (total / freq).ln() as f32;
             map.entry(syls).or_default().push(Entry { text, cost });
@@ -135,8 +144,13 @@ impl MemLexicon {
         for v in map.values_mut() {
             v.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.text.cmp(&b.text)));
         }
+        let mut variants: HashMap<Syllables, Vec<Syllables>> = HashMap::new();
+        for key in map.keys() {
+            variants.entry(toneless(key)).or_default().push(key.clone());
+        }
         MemLexicon {
             map: Arc::new(map),
+            variants: Arc::new(variants),
             prefixes: Arc::new(prefixes),
             max_len,
             common: Arc::new(common),
@@ -179,20 +193,22 @@ impl MemLexicon {
 
 impl Lexicon for MemLexicon {
     fn lookup(&self, syls: &[Syllable]) -> Vec<Entry> {
-        let Some(last) = syls.last() else {
+        let Some(keys) = self.variants.get(&toneless(syls)) else {
             return Vec::new();
         };
-
         let mut best: HashMap<&str, f32> = HashMap::new();
-        if last.is_pending() {
-            let mut buf = syls.to_vec();
-            let n = buf.len();
-            for t in Tone::ALL {
-                buf[n - 1] = last.with_tone(t);
-                self.accumulate(&buf, PENDING_PENALTY, &mut best);
-            }
-        } else {
-            self.accumulate(syls, 0.0, &mut best);
+        for key in keys {
+            let penalty = syls
+                .iter()
+                .zip(key.iter())
+                .map(|(q, k)| match () {
+                    _ if q.tone == k.tone => 0.0,
+                    _ if q.is_pending() => PENDING_PENALTY,
+                    _ if key.len() > 1 && k.tone == Some(Tone::T5) => NEUTRAL_TONE_PENALTY,
+                    _ => FUZZY_TONE_PENALTY,
+                })
+                .sum();
+            self.accumulate(key, penalty, &mut best);
         }
 
         let mut out: Vec<Entry> = best
@@ -211,18 +227,7 @@ impl Lexicon for MemLexicon {
     }
 
     fn has_prefix(&self, syls: &[Syllable]) -> bool {
-        let Some(last) = syls.last() else {
-            return true;
-        };
-        if !last.is_pending() {
-            return self.prefixes.contains(syls);
-        }
-        let mut buf = syls.to_vec();
-        let n = buf.len();
-        Tone::ALL.into_iter().any(|t| {
-            buf[n - 1] = last.with_tone(t);
-            self.prefixes.contains(buf.as_slice())
-        })
+        syls.is_empty() || self.prefixes.contains(&toneless(syls))
     }
 
     fn is_common_syllable(&self, syl: &Syllable) -> bool {
@@ -401,7 +406,25 @@ mod tests {
         let lex = MemLexicon::from_tsv("天\tㄊㄧㄢ\t1\n").unwrap();
         assert_eq!(texts(&lex.lookup(&syls("ㄊㄧㄢˉ"))), vec!["天"]);
         assert_eq!(texts(&lex.lookup(&syls("ㄊㄧㄢ"))), vec!["天"]);
-        assert!(lex.lookup(&syls("ㄊㄧㄢˊ")).is_empty());
+        let exact = lex.lookup(&syls("ㄊㄧㄢˉ"))[0].cost;
+        let other = lex.lookup(&syls("ㄊㄧㄢˊ"));
+        assert_eq!(texts(&other), vec!["天"]);
+        assert!((other[0].cost - exact - FUZZY_TONE_PENALTY).abs() < 1e-4);
+    }
+
+    #[test]
+    fn other_tones_rank_after_the_typed_tone() {
+        let lex = MemLexicon::from_tsv("打\tㄉㄚˇ\t20\n大\tㄉㄚˋ\t100\n").unwrap();
+        assert_eq!(texts(&lex.lookup(&syls("ㄉㄚˇ"))), vec!["打", "大"]);
+        assert_eq!(texts(&lex.lookup(&syls("ㄉㄚˋ"))), vec!["大", "打"]);
+    }
+
+    #[test]
+    fn other_tones_fill_in_when_the_typed_tone_has_no_entry() {
+        let lex = MemLexicon::from_tsv("誒\tㄝˋ\t9\n一個\tㄧ ㄍㄜ˙\t500\n各\tㄍㄜˋ\t50\n").unwrap();
+        assert_eq!(texts(&lex.lookup(&syls("ㄝ"))), vec!["誒"]);
+        assert_eq!(texts(&lex.lookup(&syls("ㄧ ㄍㄜˋ"))), vec!["一個"]);
+        assert!(lex.has_prefix(&syls("ㄧ ㄍㄜˋ")));
     }
 
     #[test]

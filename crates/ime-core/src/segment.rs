@@ -34,6 +34,7 @@ pub struct Costs {
     pub space: f32,
     pub punct: f32,
     pub en_glue: f32,
+    pub zhuyin_number: f32,
     pub max_en_word: usize,
 }
 
@@ -53,6 +54,7 @@ impl Default for Costs {
             space: 0.5,
             punct: 0.5,
             en_glue: 10.0,
+            zhuyin_number: 3.0,
             max_en_word: 32,
         }
     }
@@ -184,6 +186,22 @@ fn english_neighbour(
     en.contains(&word) && !chinese
 }
 
+fn toned_reach(raw: &[RawKey], start: usize, km: &dyn Keymap) -> Vec<bool> {
+    let mut reach = vec![false; raw.len() - start + 1];
+    reach[0] = true;
+    for p in start..raw.len() {
+        if !reach[p - start] {
+            continue;
+        }
+        if let Some((end, syl)) = parse_syllable(raw, p, km)
+            && !syl.is_pending()
+        {
+            reach[end - start] = true;
+        }
+    }
+    reach
+}
+
 fn is_better(cand: &State, cur: Option<&State>) -> bool {
     match cur {
         None => true,
@@ -289,6 +307,7 @@ pub fn segment(
             }
             _ => 0.0,
         };
+        let toned = toned_reach(raw, i, km);
         let mut word = String::new();
         let mut chars = 0usize;
         let mut all_digit = true;
@@ -304,7 +323,12 @@ pub fn segment(
             word.push(kj.ch);
             chars += 1;
             all_digit &= kj.ch.is_ascii_digit();
-            let cost = costs.english(&word, chars, all_digit, en) + glue;
+            let zhuyin = if all_digit && toned[j + 1 - i] {
+                costs.zhuyin_number
+            } else {
+                0.0
+            };
+            let cost = costs.english(&word, chars, all_digit, en) + glue + zhuyin;
 
             lat.relax(base, i, j + 1, cost, || SpanKind::English(word.clone()));
 
@@ -471,6 +495,16 @@ mod tests {
         );
         assert_eq!(texts(&out).concat(), "i clock");
         assert_eq!(run("up "), "ㄧㄣ");
+    }
+
+    #[test]
+    fn digit_runs_made_of_toned_syllables_are_zhuyin() {
+        let run = |k: &str| texts(&seg(&keys(k, LangHint::Auto), &none()));
+        assert_eq!(run("184184"), vec!["ㄅㄚˋ", "ㄅㄚˋ"]);
+        assert_eq!(run("28604"), vec!["ㄉㄚˊ", "ㄢˋ"]);
+        for number in ["2024", "1984", "100", "3"] {
+            assert_eq!(run(number), vec![number], "{number}");
+        }
     }
 
     #[test]
