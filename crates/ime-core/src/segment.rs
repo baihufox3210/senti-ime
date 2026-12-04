@@ -1,7 +1,7 @@
 use crate::keymap::{Keymap, ZhuyinKey};
 use crate::lexicon::{EnglishLexicon, Lexicon};
 use crate::punct;
-use crate::syllable::Syllable;
+use crate::syllable::{Syllable, Tone};
 use crate::{LangHint, RawKey};
 
 const EPS: f32 = 1e-6;
@@ -172,9 +172,16 @@ fn english_neighbour(
         return false;
     }
     let word: String = raw[end..end + len].iter().map(|k| k.ch).collect();
-    let chinese = parse_syllable(raw, end, km)
-        .is_some_and(|(e, syl)| e >= end + len && zh.is_common_syllable(&syl));
-    en.is_common(&word) && !chinese
+    let common = |syl: Syllable| {
+        let tones: &[Tone] = if syl.is_pending() { &Tone::ALL } else { &[] };
+        zh.is_common_syllable(&syl)
+            || tones
+                .iter()
+                .any(|&t| zh.is_common_syllable(&syl.with_tone(t)))
+    };
+    let chinese =
+        parse_syllable(raw, end, km).is_some_and(|(e, syl)| e >= end + len && common(syl));
+    en.contains(&word) && !chinese
 }
 
 fn is_better(cand: &State, cur: Option<&State>) -> bool {
@@ -448,6 +455,21 @@ mod tests {
         assert_eq!(run("give up"), "give up");
         assert_eq!(run("i love you"), "i love you");
         assert_eq!(run("up to date"), "up to date");
+        let rare = EnglishLexicon::from_list(&format!(
+            "{}i\t9999\nclock\t1\n",
+            (0..2100)
+                .map(|n| format!("w{n}\t100\n"))
+                .collect::<String>()
+        ))
+        .unwrap();
+        let out = segment(
+            &keys("i clock", LangHint::Auto),
+            &Dachen,
+            &zh,
+            &rare,
+            &Costs::default(),
+        );
+        assert_eq!(texts(&out).concat(), "i clock");
         assert_eq!(run("up "), "ㄧㄣ");
     }
 
