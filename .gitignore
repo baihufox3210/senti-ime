@@ -30,3 +30,5 @@ Thumbs.db
 /dist/arch/*.csv
 /dist/arch/*.gguf
 /dist/arch/*.txt
+
+/eval/lm/results/
