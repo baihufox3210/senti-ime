@@ -172,6 +172,7 @@ pub enum Action {
         items: Vec<String>,
         selected: u32,
     },
+    Notice(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -431,6 +432,10 @@ fn enc_actions(w: &mut W, actions: &[Action]) -> Result<(), ProtoError> {
                 }
                 w.u32(*selected);
             }
+            Action::Notice(s) => {
+                w.u8(4);
+                w.str(s)?;
+            }
         }
     }
     Ok(())
@@ -468,6 +473,7 @@ fn dec_actions(r: &mut R) -> Result<Vec<Action>, ProtoError> {
                     selected: r.u32()?,
                 }
             }
+            4 => Action::Notice(r.str()?),
             t => {
                 return Err(ProtoError::UnknownTag {
                     field: "動作",
@@ -841,6 +847,7 @@ mod tests {
                             selected: 0,
                         },
                         Action::Commit("x".into()),
+                        Action::Notice("詞庫".into()),
                     ],
                 },
             },

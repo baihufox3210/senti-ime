@@ -7,6 +7,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(GNUInstallDirs)
 
 find_package(Fcitx5Core REQUIRED)
+find_package(Fcitx5ModuleNotifications REQUIRED)
 find_program(CARGO cargo REQUIRED)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -32,7 +33,7 @@ add_custom_target(ime_client_ffi ALL
 add_library(senti-ime MODULE src/engine.cpp)
 add_dependencies(senti-ime ime_client_ffi)
 target_compile_options(senti-ime PRIVATE -Wall -Wextra)
-target_link_libraries(senti-ime PRIVATE Fcitx5::Core "${FFI_LIB}" pthread dl m)
+target_link_libraries(senti-ime PRIVATE Fcitx5::Core Fcitx5::Module::Notifications "${FFI_LIB}" pthread dl m)
 set_target_properties(senti-ime PROPERTIES PREFIX "")
 
 install(TARGETS senti-ime DESTINATION "${CMAKE_INSTALL_LIBDIR}/fcitx5")

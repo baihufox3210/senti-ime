@@ -48,6 +48,7 @@ enum {
 #define IME_ACT_CANDS_BEGIN 5
 #define IME_ACT_CAND 6
 #define IME_ACT_CANDS_END 7
+#define IME_ACT_NOTICE 8
 
 typedef struct ImeClient ImeClient;
 

@@ -22,6 +22,7 @@ pub const IME_ACT_PREEDIT_END: u32 = 4;
 pub const IME_ACT_CANDS_BEGIN: u32 = 5;
 pub const IME_ACT_CAND: u32 = 6;
 pub const IME_ACT_CANDS_END: u32 = 7;
+pub const IME_ACT_NOTICE: u32 = 8;
 
 #[repr(C)]
 pub struct ImeAction {
@@ -575,6 +576,7 @@ pub unsafe extern "C" fn ime_client_drain(
                     }
                     emit(IME_ACT_CANDS_END, ctx, "", 0);
                 }
+                Action::Notice(t) => emit(IME_ACT_NOTICE, ctx, &t, 0),
             }
         }
         n
@@ -841,10 +843,11 @@ mod tests {
                     selected: 0,
                 },
             ),
+            (2, Action::Notice("提示".into())),
         ]);
         let mut out: Vec<(u32, u64, String, u32)> = Vec::new();
         let n = unsafe { ime_client_drain(&mut c, collect, (&raw mut out).cast()) };
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
         let kinds: Vec<u32> = out.iter().map(|a| a.0).collect();
         assert_eq!(
             kinds,
@@ -854,7 +857,8 @@ mod tests {
                 IME_ACT_PREEDIT_END,
                 IME_ACT_CANDS_BEGIN,
                 IME_ACT_CAND,
-                IME_ACT_CANDS_END
+                IME_ACT_CANDS_END,
+                IME_ACT_NOTICE
             ]
         );
         assert_eq!(out[0].3, 6);
