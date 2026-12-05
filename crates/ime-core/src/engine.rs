@@ -2,8 +2,9 @@ use crate::context::ContextBuffer;
 use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
 use crate::english;
 use crate::keymap::Keymap;
-use crate::lexicon::{EnglishLexicon, Lexicon};
+use crate::lexicon::{EnglishLexicon, Lexicon, bigram_after, bigram_before, context_tail};
 use crate::llm::{LlmJob, LlmResult};
+use crate::privacy;
 use crate::punct;
 use crate::segment::{Costs, Span, SpanKind, segment};
 use crate::{LangHint, RawKey};
@@ -564,8 +565,8 @@ impl Engine {
         match msg {
             ShellMsg::FocusIn { ctx, program, caps } => {
                 let s = self.state_mut(ctx);
+                s.caps = caps | privacy::caps_for(&program);
                 s.program = program;
-                s.caps = caps;
                 pass_with(self.render(ctx))
             }
             ShellMsg::FocusOut { ctx } => {
@@ -749,9 +750,53 @@ impl Engine {
         Self::english_cands(g.raw.clone(), items).collect()
     }
 
+    fn rank_by_context(
+        s: &CtxState,
+        lex: &dyn Lexicon,
+        mut cands: Vec<Candidate>,
+    ) -> Vec<Candidate> {
+        let texts: Vec<(&Segment, String)> =
+            s.segments.iter().map(|g| (g, s.seg_text(g))).collect();
+        let mut start = 0;
+        while start < cands.len() {
+            let n = cands[start..]
+                .iter()
+                .take_while(|c| c.syllables == cands[start].syllables)
+                .count();
+            if cands[start].syllables > 0 && n > 1 {
+                let mut keyed: Vec<(f32, Candidate)> = cands[start..start + n]
+                    .iter()
+                    .map(|c| {
+                        let mut before = s.context.text().to_string();
+                        before.extend(
+                            texts
+                                .iter()
+                                .filter(|(g, _)| g.raw.end <= c.raw.start)
+                                .map(|(_, t)| t.as_str()),
+                        );
+                        let after: String = texts
+                            .iter()
+                            .filter(|(g, _)| g.raw.start >= c.raw.end)
+                            .map(|(_, t)| t.as_str())
+                            .collect();
+                        let bonus = bigram_after(lex, &before, &c.text)
+                            + bigram_before(lex, &c.text, &after);
+                        (c.cost - bonus, c.clone())
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (slot, (_, c)) in cands[start..start + n].iter_mut().zip(keyed) {
+                    *slot = c;
+                }
+            }
+            start += n;
+        }
+        cands
+    }
+
     fn cands_after_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
         if s.zh_spans().any(|sp| sp.start == s.cursor) {
-            return s.decoder.candidates_at(&s.spans, lex, s.cursor);
+            return Self::rank_by_context(s, lex, s.decoder.candidates_at(&s.spans, lex, s.cursor));
         }
         s.en_word(|g| g.raw.start == s.cursor)
             .map(|g| Self::english_word_cands(g, en))
@@ -765,7 +810,11 @@ impl Engine {
         if !s.zh_spans().any(|sp| sp.end == s.cursor) {
             return Vec::new();
         }
-        let zh = s.decoder.candidates_ending_at(&s.spans, lex, s.cursor);
+        let zh = Self::rank_by_context(
+            s,
+            lex,
+            s.decoder.candidates_ending_at(&s.spans, lex, s.cursor),
+        );
         let Some(run) = s.pending_letter_run() else {
             return zh;
         };
@@ -940,6 +989,7 @@ impl Engine {
     ) {
         let spans = segment(&s.raw, km, lex, en, costs);
         let locks = s.locks(true);
+        s.decoder.set_lead(context_tail(s.context.text()));
         let mut segs = s.decoder.decode(&spans, lex, &locks);
         let mut before = s.context.text().to_string();
         for g in &mut segs {
@@ -1986,6 +2036,65 @@ mod tests {
         assert_eq!(candidate_items(&r), ["天氣", "天", "添"]);
     }
 
+    const LEX_HOMOPHONES: &str =
+        "再\tㄗㄞˋ\t100\n在\tㄗㄞˋ\t90\n他\tㄊㄚ\t100\n見\tㄐㄧㄢˋ\t100\n建\tㄐㄧㄢˋ\t90\n";
+
+    fn bigram_engine(pairs: &[(&str, &str)]) -> Engine {
+        let base = MemLexicon::from_tsv(LEX_HOMOPHONES).unwrap();
+        let lex = base.with_bigrams(
+            pairs
+                .iter()
+                .map(|&(a, b)| ((a.to_string(), b.to_string()), 3.0))
+                .collect(),
+        );
+        let mut e = Engine::new(
+            Box::new(Dachen),
+            Arc::new(lex),
+            Arc::new(EnglishLexicon::default()),
+            EngineConfig::default(),
+        );
+        focus(&mut e, 0);
+        e
+    }
+
+    #[test]
+    fn candidates_follow_the_word_before_them() {
+        let mut e = bigram_engine(&[("他", "在")]);
+        type_str(&mut e, "w8 y94");
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r)[..2], ["在", "再"]);
+
+        let mut plain = bigram_engine(&[]);
+        type_str(&mut plain, "w8 y94");
+        let r = named(&mut plain, NamedKey::Down);
+        assert_eq!(candidate_items(&r)[..2], ["再", "在"]);
+    }
+
+    #[test]
+    fn candidates_follow_the_word_after_them() {
+        let mut e = bigram_engine(&[("建", "他")]);
+        type_str(&mut e, "ru04w8 ");
+        named(&mut e, NamedKey::Home);
+        let r = named(&mut e, NamedKey::Down);
+        assert_eq!(candidate_items(&r)[..2], ["建", "見"]);
+    }
+
+    #[test]
+    fn text_before_the_composition_steers_the_first_word() {
+        let mut e = bigram_engine(&[("他", "在")]);
+        e.handle(ShellMsg::Surrounding {
+            ctx: CTX,
+            text: "他".into(),
+            cursor: 3,
+        });
+        type_str(&mut e, "y94");
+        assert_eq!(segment_texts(&e), ["在"]);
+
+        let mut other = bigram_engine(&[("他", "在")]);
+        type_str(&mut other, "y94");
+        assert_eq!(segment_texts(&other), ["再"]);
+    }
+
     #[test]
     fn editing_one_char_keeps_word_bound() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
@@ -2234,6 +2343,45 @@ mod tests {
         assert!(!e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
         named(&mut e, NamedKey::Enter);
         assert_eq!(committed(&mut e), [(vec!["你".to_string()], false)]);
+    }
+
+    fn focus_program(e: &mut Engine, program: &str) {
+        e.handle(ShellMsg::FocusIn {
+            ctx: CTX,
+            program: program.into(),
+            caps: 0,
+        });
+    }
+
+    #[test]
+    fn terminals_are_recognised_by_program_name_even_without_the_flag() {
+        let mut e = engine();
+        focus_program(&mut e, "org.kde.konsole");
+        type_str(&mut e, "su3");
+        assert!(!e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], false)]);
+        let r = ctrl(&mut e, '[');
+        assert!(!r.handled);
+    }
+
+    #[test]
+    fn password_managers_are_recognised_by_program_name() {
+        let mut e = engine();
+        focus_program(&mut e, "org.keepassxc.KeePassXC");
+        type_str(&mut e, "su3");
+        assert!(!e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], false)]);
+    }
+
+    #[test]
+    fn ordinary_programs_are_still_recorded() {
+        let mut e = engine();
+        focus_program(&mut e, "kate");
+        type_str(&mut e, "su3");
+        named(&mut e, NamedKey::Enter);
+        assert_eq!(committed(&mut e), [(vec!["你".to_string()], true)]);
     }
 
     #[test]

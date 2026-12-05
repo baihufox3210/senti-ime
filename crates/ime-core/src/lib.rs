@@ -5,6 +5,7 @@ pub mod english;
 pub mod keymap;
 pub mod lexicon;
 pub mod llm;
+pub mod privacy;
 pub mod punct;
 pub mod segment;
 pub mod syllable;

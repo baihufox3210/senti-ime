@@ -23,6 +23,7 @@ Thumbs.db
 /data/*
 !/data/zh/
 !/data/en/
+!/data/privacy.txt
 
 /dist/arch/src/
 /dist/arch/pkg/

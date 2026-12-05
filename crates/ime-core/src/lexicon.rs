@@ -10,6 +10,9 @@ const FUZZY_SOUND_PENALTY: f32 = 5.0;
 const USER_WORD_FREQ: f64 = 1000.0;
 const FUZZY: &str = include_str!("../../../data/zh/fuzzy.txt");
 const COMMON_CHAR_FREQ: f64 = 100.0;
+const CHAR_PRIOR_WEIGHT: f32 = 0.05;
+const CHAR_PRIOR_CAP: f32 = 4.0;
+const CONTEXT_WORD_CHARS: usize = 4;
 const FREQ_ERR: &str = "頻率必須是大於 0 的有限數字";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +76,45 @@ fn sound_alternatives(key: &[Syllable]) -> Vec<Syllables> {
         }
     }
     out
+}
+
+fn char_participation(
+    counts: &HashMap<(Box<[Syllable]>, String), f64>,
+) -> HashMap<(char, Syllable), f64> {
+    let mut out: HashMap<(char, Syllable), f64> = HashMap::new();
+    for ((syls, text), freq) in counts {
+        if syls.len() < 2 || text.chars().count() != syls.len() {
+            continue;
+        }
+        for (c, y) in text.chars().zip(syls.iter()) {
+            *out.entry((c, *y)).or_insert(0.0) += freq;
+        }
+    }
+    out
+}
+
+fn apply_char_prior(
+    syl: Syllable,
+    entries: &mut [Entry],
+    participation: &HashMap<(char, Syllable), f64>,
+) {
+    let score = |e: &Entry| {
+        let mut cs = e.text.chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), None) => {
+                Some((participation.get(&(c, syl)).copied().unwrap_or(0.0) + 1.0).ln() as f32)
+            }
+            _ => None,
+        }
+    };
+    let Some(best) = entries.iter().filter_map(score).reduce(f32::max) else {
+        return;
+    };
+    for e in entries.iter_mut() {
+        if let Some(s) = score(e) {
+            e.cost += CHAR_PRIOR_WEIGHT * (best - s).min(CHAR_PRIOR_CAP);
+        }
+    }
 }
 
 fn toneless(syls: &[Syllable]) -> Syllables {
@@ -146,6 +188,32 @@ pub trait Lexicon: Send + Sync {
     }
 }
 
+pub fn context_tail(text: &str) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(CONTEXT_WORD_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    &text[start..]
+}
+
+pub fn bigram_after(lex: &dyn Lexicon, before: &str, next: &str) -> f32 {
+    before
+        .char_indices()
+        .rev()
+        .take(CONTEXT_WORD_CHARS)
+        .map(|(i, _)| lex.bigram(&before[i..], next))
+        .fold(0.0, f32::max)
+}
+
+pub fn bigram_before(lex: &dyn Lexicon, prev: &str, after: &str) -> f32 {
+    after
+        .char_indices()
+        .take(CONTEXT_WORD_CHARS)
+        .map(|(i, c)| lex.bigram(prev, &after[..i + c.len_utf8()]))
+        .fold(0.0, f32::max)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MemLexicon {
     map: Arc<HashMap<Box<[Syllable]>, Vec<Entry>>>,
@@ -157,6 +225,8 @@ pub struct MemLexicon {
     bigrams: Arc<HashMap<String, HashMap<String, f32>>>,
     total: f64,
     user: Arc<UserWords>,
+    exact_sounds: bool,
+    exact_tones: bool,
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +255,7 @@ impl MemLexicon {
         let mut prefixes: HashSet<Box<[Syllable]>> = HashSet::new();
         let mut max_len = 0;
         let mut common = HashSet::new();
+        let participation = char_participation(&counts);
 
         for ((syls, text), freq) in counts {
             max_len = max_len.max(syls.len());
@@ -200,7 +271,10 @@ impl MemLexicon {
             let cost = (total / freq).ln() as f32;
             map.entry(syls).or_default().push(Entry { text, cost });
         }
-        for v in map.values_mut() {
+        for (key, v) in map.iter_mut() {
+            if let [y] = **key {
+                apply_char_prior(y, v, &participation);
+            }
             v.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.text.cmp(&b.text)));
         }
         let mut variants: HashMap<Syllables, Vec<Syllables>> = HashMap::new();
@@ -217,7 +291,39 @@ impl MemLexicon {
             bigrams: Arc::default(),
             total,
             user: Arc::default(),
+            exact_sounds: false,
+            exact_tones: false,
         }
+    }
+
+    pub fn with_exact_matching(&self, sounds: bool, tones: bool) -> Self {
+        MemLexicon {
+            exact_sounds: sounds,
+            exact_tones: tones,
+            ..self.clone()
+        }
+    }
+
+    fn sound_queries(&self, base: &[Syllable]) -> Vec<Syllables> {
+        if self.exact_sounds {
+            Vec::new()
+        } else {
+            sound_alternatives(base)
+        }
+    }
+
+    fn tone_penalty(&self, typed: &[Syllable], key: &[Syllable]) -> Option<f32> {
+        let mut total = 0.0;
+        for (q, k) in typed.iter().zip(key.iter()) {
+            total += match () {
+                _ if q.tone == k.tone => 0.0,
+                _ if q.is_pending() => PENDING_PENALTY,
+                _ if key.len() > 1 && k.tone == Some(Tone::T5) => NEUTRAL_TONE_PENALTY,
+                _ if self.exact_tones => return None,
+                _ => FUZZY_TONE_PENALTY,
+            };
+        }
+        Some(total)
     }
 
     pub fn len(&self) -> usize {
@@ -334,7 +440,7 @@ impl MemLexicon {
 impl Lexicon for MemLexicon {
     fn lookup(&self, syls: &[Syllable]) -> Vec<Entry> {
         let base = toneless(syls);
-        let alternatives = sound_alternatives(&base);
+        let alternatives = self.sound_queries(&base);
         let queries = std::iter::once((&base, 0.0))
             .chain(alternatives.iter().map(|q| (q, FUZZY_SOUND_PENALTY)));
         let mut best: HashMap<&str, f32> = HashMap::new();
@@ -346,16 +452,9 @@ impl Lexicon for MemLexicon {
         for (map, variants) in indexes {
             for &(query, extra) in &queries {
                 for key in variants.get(query).into_iter().flatten() {
-                    let penalty: f32 = syls
-                        .iter()
-                        .zip(key.iter())
-                        .map(|(q, k)| match () {
-                            _ if q.tone == k.tone => 0.0,
-                            _ if q.is_pending() => PENDING_PENALTY,
-                            _ if key.len() > 1 && k.tone == Some(Tone::T5) => NEUTRAL_TONE_PENALTY,
-                            _ => FUZZY_TONE_PENALTY,
-                        })
-                        .sum();
+                    let Some(penalty) = self.tone_penalty(syls, key) else {
+                        continue;
+                    };
                     self.accumulate(map, key, extra + penalty, &mut best);
                 }
             }
@@ -379,7 +478,7 @@ impl Lexicon for MemLexicon {
     fn has_prefix(&self, syls: &[Syllable]) -> bool {
         let base = toneless(syls);
         let known = |q: &Syllables| self.prefixes.contains(q) || self.user.prefixes.contains(q);
-        syls.is_empty() || known(&base) || sound_alternatives(&base).iter().any(known)
+        syls.is_empty() || known(&base) || self.sound_queries(&base).iter().any(known)
     }
 
     fn is_common_syllable(&self, syl: &Syllable) -> bool {
@@ -783,11 +882,46 @@ mod tests {
     }
 
     #[test]
+    fn exact_matching_turns_off_similar_sounds_and_wrong_tones() {
+        let base =
+            MemLexicon::from_tsv("知道\tㄓ ㄉㄠˋ\t500\n資\tㄗ\t50\n知\tㄓ\t900\n你\tㄋㄧˇ\t900\n")
+                .unwrap();
+        let sounds = base.with_exact_matching(true, false);
+        assert!(sounds.lookup(&syls("ㄗ ㄉㄠˋ")).is_empty());
+        assert_eq!(texts(&sounds.lookup(&syls("ㄗ"))), vec!["資"]);
+        assert!(!sounds.has_prefix(&syls("ㄓ ㄇ")));
+        assert_eq!(texts(&sounds.lookup(&syls("ㄋㄧˊ"))), vec!["你"]);
+
+        let tones = base.with_exact_matching(false, true);
+        assert!(tones.lookup(&syls("ㄋㄧˊ")).is_empty());
+        assert_eq!(texts(&tones.lookup(&syls("ㄋㄧˇ"))), vec!["你"]);
+        assert_eq!(texts(&tones.lookup(&syls("ㄗ ㄉㄠˋ"))), vec!["知道"]);
+    }
+
+    #[test]
     fn fuzzy_pairs_are_symmetric_and_loaded_from_the_data_file() {
         let pairs = fuzzy_pairs();
         assert!(pairs[&'ㄓ'].contains(&'ㄗ') && pairs[&'ㄗ'].contains(&'ㄓ'));
         assert!(pairs[&'ㄣ'].contains(&'ㄥ'));
         assert!(!pairs.contains_key(&'ㄅ'));
+    }
+
+    #[test]
+    fn tied_homophones_rank_by_how_many_words_use_them() {
+        let lex = MemLexicon::from_tsv(
+            "再\tㄗㄞˋ\t100\n在\tㄗㄞˋ\t100\n現在\tㄒㄧㄢˋ ㄗㄞˋ\t800\n存在\tㄘㄨㄣˊ ㄗㄞˋ\t500\n再見\tㄗㄞˋ ㄐㄧㄢˋ\t200\n",
+        )
+        .unwrap();
+        assert_eq!(texts(&lex.lookup(&syls("ㄗㄞˋ")))[..2], ["在", "再"]);
+    }
+
+    #[test]
+    fn clearly_more_frequent_homophones_are_not_overturned_by_word_counts() {
+        let lex = MemLexicon::from_tsv(
+            "睡\tㄕㄨㄟˋ\t900\n稅\tㄕㄨㄟˋ\t300\n稅金\tㄕㄨㄟˋ ㄐㄧㄣ\t800\n稅務\tㄕㄨㄟˋ ㄨˋ\t800\n",
+        )
+        .unwrap();
+        assert_eq!(texts(&lex.lookup(&syls("ㄕㄨㄟˋ")))[0], "睡");
     }
 
     #[test]

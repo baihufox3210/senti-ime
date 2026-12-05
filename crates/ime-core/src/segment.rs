@@ -24,6 +24,7 @@ pub struct Costs {
     pub zh_syllable: f32,
     pub zh_common: f32,
     pub zh_typo: f32,
+    pub typo_fix: bool,
     pub zh_pending: f32,
     pub zh_unmapped: f32,
     pub en_dict_word: f32,
@@ -45,6 +46,7 @@ impl Default for Costs {
             zh_syllable: 1.0,
             zh_common: 0.8,
             zh_typo: 2.5,
+            typo_fix: true,
             zh_pending: 1.2,
             zh_unmapped: 50.0,
             en_dict_word: 0.9,
@@ -356,7 +358,9 @@ pub fn segment(
             lat.relax(base, i, end, cost, || SpanKind::Zhuyin(syl));
         }
 
-        if let Some((end, syl)) = typo_fix(raw, i, km, zh, en) {
+        if costs.typo_fix
+            && let Some((end, syl)) = typo_fix(raw, i, km, zh, en)
+        {
             lat.relax(base, i, end, costs.zh_typo, || SpanKind::Zhuyin(syl));
         }
 
@@ -608,6 +612,28 @@ mod tests {
         assert_eq!(run("cl3"), vec!["ㄏㄠˇ"]);
         assert_eq!(run("ps4").concat(), "ps4");
         assert_eq!(run("s ").concat(), "s ");
+    }
+
+    #[test]
+    fn typo_fixing_can_be_switched_off() {
+        let zh = MemLexicon::from_tsv("你\tㄋㄧˇ\t900\n好\tㄏㄠˇ\t800\n").unwrap();
+        let en = EnglishLexicon::from_list("ps\n").unwrap();
+        let costs = Costs {
+            typo_fix: false,
+            ..Costs::default()
+        };
+        let run = |k: &str| {
+            texts(&segment(
+                &keys(k, LangHint::Auto),
+                &Dachen,
+                &zh,
+                &en,
+                &costs,
+            ))
+        };
+        assert_eq!(run("s3").concat(), "s3");
+        assert_eq!(run("us3").concat(), "us3");
+        assert_eq!(run("su3"), vec!["ㄋㄧˇ"]);
     }
 
     #[test]

@@ -1,0 +1,45 @@
+# 依程式名稱保護隱私，由 crates/ime-core/src/privacy.rs 在編譯時嵌入。
+# 輸入法回報的程式名稱（例如 org.kde.konsole）只要包含下列任一名稱（不分大小寫），就視為該類型。
+# fcitx5 的終端機旗標要靠程式自己設定，很多終端機沒有設，所以另外用名稱判斷。
+#
+# sensitive：密碼管理員、金鑰與授權對話框。不記錄輸入、不送語言模型。
+# terminal：終端機。同上，並且 Ctrl+[ 直接交給程式（等同 Esc）。
+# 格式：類型<TAB>名稱
+
+sensitive	keepassxc
+sensitive	bitwarden
+sensitive	1password
+sensitive	proton-pass
+sensitive	enpass
+sensitive	seahorse
+sensitive	gnome-keyring
+sensitive	kwalletmanager
+sensitive	pinentry
+sensitive	askpass
+sensitive	polkit
+sensitive	kdesu
+
+terminal	konsole
+terminal	yakuake
+terminal	kitty
+terminal	alacritty
+terminal	foot
+terminal	wezterm
+terminal	ghostty
+terminal	xterm
+terminal	rxvt
+terminal	gnome-terminal
+terminal	ptyxis
+terminal	kgx
+terminal	terminator
+terminal	tilix
+terminal	xfce4-terminal
+terminal	lxterminal
+terminal	qterminal
+terminal	sakura
+terminal	guake
+terminal	terminology
+terminal	cool-retro-term
+terminal	tabby
+terminal	contour
+terminal	st-256color

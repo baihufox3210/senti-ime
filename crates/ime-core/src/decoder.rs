@@ -1,4 +1,4 @@
-use crate::lexicon::{Entry, Lexicon};
+use crate::lexicon::{Entry, Lexicon, bigram_after};
 use crate::segment::{Span, SpanKind};
 use crate::syllable::Syllable;
 
@@ -69,6 +69,7 @@ pub fn decode_with(spans: &[Span], lex: &dyn Lexicon, cfg: &DecodeConfig) -> Vec
 pub struct Decoder {
     cfg: DecodeConfig,
     runs: Vec<RunCache>,
+    lead: String,
 }
 
 impl Decoder {
@@ -76,7 +77,12 @@ impl Decoder {
         Decoder {
             cfg,
             runs: Vec::new(),
+            lead: String::new(),
         }
+    }
+
+    pub fn set_lead(&mut self, lead: &str) {
+        self.lead = lead.to_owned();
     }
 
     pub fn config(&self) -> &DecodeConfig {
@@ -97,7 +103,7 @@ impl Decoder {
     pub fn decode(&mut self, spans: &[Span], lex: &dyn Lexicon, locks: &[Lock]) -> Vec<Segment> {
         let mut out = Vec::new();
         let mut run_idx = 0;
-        for group in spans.chunk_by(|a, b| is_zh(a) == is_zh(b)) {
+        for (gi, group) in spans.chunk_by(|a, b| is_zh(a) == is_zh(b)).enumerate() {
             if !is_zh(&group[0]) {
                 out.extend(group.iter().filter_map(english_segment));
                 continue;
@@ -105,7 +111,8 @@ impl Decoder {
             if self.runs.len() == run_idx {
                 self.runs.push(RunCache::default());
             }
-            out.extend(self.runs[run_idx].decode(group, lex, &self.cfg, locks));
+            let lead = if gi == 0 { self.lead.as_str() } else { "" };
+            out.extend(self.runs[run_idx].decode(group, lex, &self.cfg, locks, lead));
             run_idx += 1;
         }
         self.runs.truncate(run_idx);
@@ -248,6 +255,7 @@ struct RunLock {
 #[derive(Debug, Default)]
 struct RunCache {
     syls: Vec<Syllable>,
+    lead: String,
     locks: Vec<RunLock>,
     max_len: usize,
     steps: Vec<Option<Step>>,
@@ -261,6 +269,7 @@ impl RunCache {
         lex: &dyn Lexicon,
         cfg: &DecodeConfig,
         locks: &[Lock],
+        lead: &str,
     ) -> Vec<Segment> {
         let items: Vec<(Syllable, usize, usize)> = run
             .iter()
@@ -271,7 +280,7 @@ impl RunCache {
         let max_len = lex.max_word_len();
         let run_locks = map_locks(&items, locks);
 
-        let p = if self.max_len == max_len && self.locks == run_locks {
+        let p = if self.max_len == max_len && self.locks == run_locks && self.lead == lead {
             self.syls
                 .iter()
                 .zip(&syls)
@@ -339,8 +348,12 @@ impl RunCache {
                 let seg = &syls[k..end];
                 let prefix = lex.has_prefix(seg);
                 let mut entries = if prefix { lex.lookup(seg) } else { Vec::new() };
-                if let Some(prev) = &prev {
-                    apply_bigrams(&mut entries, |t| lex.bigram(prev, t));
+                match &prev {
+                    Some(prev) => apply_bigrams(&mut entries, |t| lex.bigram(prev, t)),
+                    None if !lead.is_empty() => {
+                        apply_bigrams(&mut entries, |t| bigram_after(lex, lead, t));
+                    }
+                    None => {}
                 }
                 let cost = match entries.first() {
                     Some(e) => Some(e.cost),
@@ -381,6 +394,7 @@ impl RunCache {
         words.reverse();
 
         self.syls = syls;
+        self.lead = lead.to_owned();
         self.locks = run_locks;
         self.max_len = max_len;
         words
