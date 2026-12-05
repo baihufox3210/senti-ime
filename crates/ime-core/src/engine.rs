@@ -481,6 +481,10 @@ pub struct Engine {
     tick: u64,
 }
 
+fn single_chars(cands: Vec<Candidate>) -> Vec<Candidate> {
+    cands.into_iter().filter(|c| c.syllables == 1).collect()
+}
+
 fn pass() -> Response {
     Response {
         handled: false,
@@ -796,7 +800,11 @@ impl Engine {
 
     fn cands_after_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
         if s.zh_spans().any(|sp| sp.start == s.cursor) {
-            return Self::rank_by_context(s, lex, s.decoder.candidates_at(&s.spans, lex, s.cursor));
+            return Self::rank_by_context(
+                s,
+                lex,
+                single_chars(s.decoder.candidates_at(&s.spans, lex, s.cursor)),
+            );
         }
         s.en_word(|g| g.raw.start == s.cursor)
             .map(|g| Self::english_word_cands(g, en))
@@ -813,7 +821,7 @@ impl Engine {
         let zh = Self::rank_by_context(
             s,
             lex,
-            s.decoder.candidates_ending_at(&s.spans, lex, s.cursor),
+            single_chars(s.decoder.candidates_ending_at(&s.spans, lex, s.cursor)),
         );
         let Some(run) = s.pending_letter_run() else {
             return zh;
@@ -911,7 +919,7 @@ impl Engine {
                 auto: false,
             },
         );
-        s.cursor = range.end;
+        s.cursor = c.raw.end;
         s.cand = None;
         s.last_auto = None;
         let zhuyin = s.zhuyin_of(&c.raw);
@@ -2020,12 +2028,12 @@ mod tests {
     }
 
     #[test]
-    fn candidate_window_lists_words_before_the_end_and_after_the_cursor_elsewhere() {
+    fn candidate_window_lists_single_chars_before_the_end_and_after_the_cursor_elsewhere() {
         let mut e = engine_with(LEX_WORD, EngineConfig::default());
         type_str(&mut e, "wu0 fu4");
         assert_eq!(segment_texts(&e), ["天氣"]);
         let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_items(&r), ["天氣", "氣", "器"]);
+        assert_eq!(candidate_items(&r), ["氣", "器"]);
         named(&mut e, NamedKey::Escape);
         named(&mut e, NamedKey::Left);
         let r = named(&mut e, NamedKey::Down);
@@ -2033,7 +2041,7 @@ mod tests {
         named(&mut e, NamedKey::Escape);
         named(&mut e, NamedKey::Home);
         let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_items(&r), ["天氣", "天", "添"]);
+        assert_eq!(candidate_items(&r), ["天", "添"]);
     }
 
     const LEX_HOMOPHONES: &str =
@@ -2101,13 +2109,14 @@ mod tests {
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('3'));
+        press(&mut e, KeyEvent::char('2'));
         assert_eq!(segment_texts(&e), ["添氣"]);
         assert!(e.ctxs[&CTX].segments[0].locked);
+        assert_eq!(e.ctxs[&CTX].cursor, e.ctxs[&CTX].stops[1]);
 
         named(&mut e, NamedKey::End);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('3'));
+        press(&mut e, KeyEvent::char('2'));
         assert_eq!(segment_texts(&e), ["添器"]);
         assert!(e.take_effects().iter().any(|f| matches!(
             f,
@@ -2131,7 +2140,7 @@ mod tests {
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('3'));
+        press(&mut e, KeyEvent::char('2'));
         e.take_effects();
         named(&mut e, NamedKey::Enter);
         assert_eq!(
@@ -2240,7 +2249,7 @@ mod tests {
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('3'));
+        press(&mut e, KeyEvent::char('2'));
         assert_eq!(segment_texts(&e), ["添氣"]);
         named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Right);
@@ -2255,7 +2264,7 @@ mod tests {
         type_str(&mut e, "wu0 fu4");
         named(&mut e, NamedKey::Home);
         named(&mut e, NamedKey::Down);
-        press(&mut e, KeyEvent::char('3'));
+        press(&mut e, KeyEvent::char('2'));
         named(&mut e, NamedKey::End);
         named(&mut e, NamedKey::Backspace);
         assert_eq!(e.composition(CTX), "添");
