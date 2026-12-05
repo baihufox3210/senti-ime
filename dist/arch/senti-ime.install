@@ -3,6 +3,7 @@ post_install() {
 ==> 啟用 daemon（每個使用者各自執行一次）：
       systemctl --user enable --now senti-ime-daemon
 ==> 在 fcitx5 設定中加入「Senti 注音」輸入法
+==> 可在應用程式選單搜尋「Senti 注音」開啟個人詞庫管理視窗
 EOF
 }
 
