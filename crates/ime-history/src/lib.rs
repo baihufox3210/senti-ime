@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 const SECS_PER_DAY: u64 = 86_400;
 const MANUAL_PROGRAM: &str = "manual";
+const RECENCY_HALF_LIFE_DAYS: f32 = 60.0;
 const MANUAL_WEIGHT: u32 = 5;
 
 pub const KEY_LEN: usize = 32;
@@ -249,18 +250,18 @@ impl Default for BoostWeights {
 
 #[derive(Debug, Default)]
 struct Counts {
-    chosen: HashMap<String, u32>,
-    committed: HashMap<String, u32>,
-    pairs: HashMap<(String, String), u32>,
+    chosen: HashMap<String, f32>,
+    committed: HashMap<String, f32>,
+    pairs: HashMap<(String, String), f32>,
     learned: HashMap<(String, String), u32>,
     manual: HashSet<(String, String)>,
 }
 
 impl Counts {
-    fn add(&mut self, ev: &HistoryEvent) {
+    fn add(&mut self, ev: &HistoryEvent, weight: f32) {
         match ev {
             HistoryEvent::CandidateChosen { chosen, .. } if !chosen.is_empty() => {
-                *self.chosen.entry(chosen.clone()).or_default() += 1;
+                *self.chosen.entry(chosen.clone()).or_default() += weight;
             }
             HistoryEvent::WordLearned { zhuyin, text, .. }
                 if !zhuyin.is_empty() && !text.is_empty() =>
@@ -275,7 +276,7 @@ impl Counts {
             }
             HistoryEvent::Committed { words, .. } => {
                 for w in words.iter().filter(|w| !w.is_empty()) {
-                    *self.committed.entry(w.clone()).or_default() += 1;
+                    *self.committed.entry(w.clone()).or_default() += weight;
                 }
                 for pair in words
                     .windows(2)
@@ -284,7 +285,7 @@ impl Counts {
                     *self
                         .pairs
                         .entry((pair[0].clone(), pair[1].clone()))
-                        .or_default() += 1;
+                        .or_default() += weight;
                 }
             }
             _ => {}
@@ -322,7 +323,7 @@ impl Recorder {
         }
         self.store.append(ev)?;
         if let Some(c) = &mut self.counts {
-            c.add(ev);
+            c.add(ev, 1.0);
         }
         Ok(true)
     }
@@ -330,8 +331,9 @@ impl Recorder {
     fn counts(&mut self) -> io::Result<&Counts> {
         if self.counts.is_none() {
             let mut c = Counts::default();
-            for (_, ev) in self.store.events()? {
-                c.add(&ev);
+            let t = now();
+            for (ts, ev) in self.store.events()? {
+                c.add(&ev, recency(t, ts));
             }
             self.counts = Some(c);
         }
@@ -347,7 +349,7 @@ impl Recorder {
                 continue;
             }
             for (word, n) in map {
-                *out.entry(word.clone()).or_insert(0.0) += weight * *n as f32;
+                *out.entry(word.clone()).or_insert(0.0) += weight * *n;
             }
         }
         Ok(out)
@@ -366,7 +368,7 @@ impl Recorder {
             .counts()?
             .pairs
             .iter()
-            .map(|(pair, &n)| (pair.clone(), (n as f32).ln_1p() * scale))
+            .map(|(pair, &n)| (pair.clone(), n.ln_1p() * scale))
             .collect())
     }
 
@@ -412,7 +414,7 @@ impl Recorder {
         };
         self.store.append(&ev)?;
         if let Some(c) = &mut self.counts {
-            c.add(&ev);
+            c.add(&ev, 1.0);
         }
         Ok(())
     }
@@ -479,6 +481,11 @@ fn scrub(ev: HistoryEvent, hit: impl Fn(&str) -> bool) -> Vec<HistoryEvent> {
         }
         other => vec![other],
     }
+}
+
+fn recency(now: u64, ts: u64) -> f32 {
+    let days = now.saturating_sub(ts) as f32 / SECS_PER_DAY as f32;
+    0.5f32.powf(days / RECENCY_HALF_LIFE_DAYS)
 }
 
 fn now() -> u64 {
@@ -1123,6 +1130,35 @@ mod tests {
 
         r.weights.committed = 0.0;
         assert!(!r.word_weights().unwrap().contains_key("天氣"));
+    }
+
+    #[test]
+    fn recent_choices_weigh_more_than_old_ones() {
+        let dir = TempDir::new();
+        let mut store = open(&dir);
+        store
+            .rewrite(vec![
+                (now() - 120 * SECS_PER_DAY, chosen("kate", "舊")),
+                (now() - SECS_PER_DAY, chosen("kate", "新")),
+            ])
+            .unwrap();
+        let mut r = Recorder::new(PrivacyPolicy::default(), Box::new(store));
+        let w = r.word_weights().unwrap();
+        assert!(w["新"] > 0.9 * r.weights.chosen);
+        assert!((w["舊"] - 0.25 * r.weights.chosen).abs() < 0.01);
+    }
+
+    #[test]
+    fn many_old_choices_can_still_outweigh_one_recent_choice() {
+        let dir = TempDir::new();
+        let mut store = open(&dir);
+        let old = now() - 60 * SECS_PER_DAY;
+        let mut events = vec![(now(), chosen("kate", "新"))];
+        events.extend((0..8).map(|_| (old, chosen("kate", "舊"))));
+        store.rewrite(events).unwrap();
+        let mut r = Recorder::new(PrivacyPolicy::default(), Box::new(store));
+        let w = r.word_weights().unwrap();
+        assert!(w["舊"] > w["新"]);
     }
 
     #[test]
