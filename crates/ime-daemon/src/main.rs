@@ -1,13 +1,18 @@
+mod config;
+
 use ime_core::llm::LlmResult;
+use ime_core::privacy;
+use ime_core::segment::Costs;
 use ime_core::syllable::{Syllable, Tone};
 use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon};
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
-use ime_platform::{FileKeyStore, Key, KeyStore, SystemKeyStore, harden_process, paths, transport};
+use ime_platform::{FileKeyStore, harden_process, paths, transport};
 use ime_predictor::{
     LanguageModel, NullModel, Predictor, PredictorConfig, PredictorHandle, PredictorWorker,
 };
 use ime_protocol::{
-    AdminReply, AdminReq, CtxId, Frame, MAX_WORDS, ShellMsg, WordInfo, read_frame, write_frame,
+    Action, AdminReply, AdminReq, CtxId, Frame, MAX_WORDS, ShellMsg, WordInfo, caps, read_frame,
+    write_frame,
 };
 use std::collections::HashMap;
 use std::io::{self, BufReader};
@@ -21,6 +26,12 @@ use std::time::{Duration, Instant};
 
 const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/en/words.sample.txt");
+
+const SAMPLE_DATA_NOTICE: &str = "目前使用的是內建範例詞庫，只有幾十個詞，幾乎無法正常輸入。請執行 scripts/fetch_lexicon.sh 安裝完整詞庫，或改用安裝套件。";
+const HISTORY_OFF_NOTICE: &str = "輸入紀錄已停用（無法取得金鑰或開啟紀錄檔），個人詞頻不會累積。原因請看 journalctl --user -u senti-ime-daemon。";
+const FIRST_RUN_TIP: &str = "Senti 注音快速說明：按 ↓ 開啟選字；Tab 切換中英；Ctrl 加標點鍵輸入全形標點；大寫字母強制英文。";
+const TIPS_MARKER: &str = "tips-shown";
+const CONFIG_FILE: &str = "config";
 
 const BOOST_SCALE: f32 = 0.5;
 const BIGRAM_SCALE: f32 = 1.0;
@@ -47,8 +58,6 @@ const USAGE: &str = "\
   --endpoint PATH     IPC 位址
   --no-llm            停用語言模型
   --no-history        停用輸入紀錄
-  --key-store KIND    紀錄金鑰存放處：auto（預設；已有檔案金鑰就用檔案，否則用系統金鑰庫，
-                      無法使用且尚無紀錄時改用設定目錄的檔案）、system、file
   --no-harden         不關閉 core dump 與 ptrace（方便除錯）
   -h, --help          顯示說明";
 
@@ -62,14 +71,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum KeyBackend {
-    #[default]
-    Auto,
-    System,
-    File,
-}
-
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     lexicon: Option<PathBuf>,
@@ -79,7 +80,6 @@ struct Args {
     endpoint: Option<String>,
     no_llm: bool,
     no_history: bool,
-    key_store: KeyBackend,
     no_harden: bool,
 }
 
@@ -104,14 +104,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
             }
             "--no-llm" => a.no_llm = true,
             "--no-history" => a.no_history = true,
-            "--key-store" => {
-                a.key_store = match value()?.as_str() {
-                    "auto" => KeyBackend::Auto,
-                    "system" => KeyBackend::System,
-                    "file" => KeyBackend::File,
-                    v => return Err(format!("--key-store 只接受 auto、system、file：{v}")),
-                };
-            }
             "--no-harden" => a.no_harden = true,
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("未知參數：{other}\n\n{USAGE}")),
@@ -124,16 +116,27 @@ fn invalid(what: &str, e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{what}格式錯誤：{e}"))
 }
 
-fn load_text(explicit: Option<&Path>, name: &str, fallback: &str) -> io::Result<String> {
+fn load_text(explicit: Option<&Path>, name: &str, fallback: &str) -> io::Result<(String, bool)> {
     let Some(path) = explicit
         .map(Path::to_path_buf)
         .or_else(|| paths::find_data(name))
     else {
         log!("找不到 {name}，使用內建範例資料");
-        return Ok(fallback.to_string());
+        return Ok((fallback.to_string(), true));
     };
     std::fs::read_to_string(&path)
+        .map(|text| (text, false))
         .map_err(|e| io::Error::new(e.kind(), format!("讀取 {} 失敗：{e}", path.display())))
+}
+
+fn take_first_run_tip(dir: &Path) -> Option<String> {
+    let marker = dir.join(TIPS_MARKER);
+    if marker.exists() {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    std::fs::write(&marker, b"").ok()?;
+    Some(FIRST_RUN_TIP.to_string())
 }
 
 fn boosted(base: &MemLexicon, rec: &mut Recorder) -> MemLexicon {
@@ -160,38 +163,9 @@ fn boosted(base: &MemLexicon, rec: &mut Recorder) -> MemLexicon {
     }
 }
 
-fn auto_key(file: &FileKeyStore, system: &dyn KeyStore, has_history: bool) -> io::Result<Key> {
-    if file.has(HISTORY_KEY) {
-        return file.get_or_create(HISTORY_KEY);
-    }
-    match system.get_or_create(HISTORY_KEY) {
-        Ok(k) => Ok(k),
-        Err(e) if !has_history => {
-            log!(
-                "系統金鑰庫無法使用（{e}），改把紀錄金鑰存在 {}",
-                file.dir.display()
-            );
-            file.get_or_create(HISTORY_KEY)
-        }
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("系統金鑰庫無法使用，而既有紀錄可能是用它加密的：{e}"),
-        )),
-    }
-}
-
-fn history_key(backend: KeyBackend, history: &Path) -> io::Result<Key> {
-    let file = FileKeyStore::new(paths::config_dir().join("keys"));
-    match backend {
-        KeyBackend::File => file.get_or_create(HISTORY_KEY),
-        KeyBackend::System => SystemKeyStore::new().get_or_create(HISTORY_KEY),
-        KeyBackend::Auto => auto_key(&file, &SystemKeyStore::new(), history.exists()),
-    }
-}
-
-fn open_history(backend: KeyBackend) -> Option<Recorder> {
+fn open_history() -> Option<Recorder> {
     let path = paths::data_dir().join(HISTORY_FILE);
-    let key = match history_key(backend, &path) {
+    let key = match FileKeyStore::new(paths::config_dir().join("keys")).get_or_create(HISTORY_KEY) {
         Ok(k) => k,
         Err(e) => {
             log!("無法取得紀錄金鑰，本次停用輸入紀錄：{e}");
@@ -281,6 +255,7 @@ struct Shared {
     next_ctx: AtomicU64,
     predictor: PredictorHandle,
     history: Option<Sender<HistoryMsg>>,
+    notices: Mutex<Vec<String>>,
 }
 
 enum HistoryMsg {
@@ -451,6 +426,7 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
     let mut ids: HashMap<CtxId, CtxId> = HashMap::new();
+    let mut announced = 0;
     let result = (|| -> io::Result<()> {
         loop {
             let (id, mut msg) = match read_frame(&mut reader)? {
@@ -484,11 +460,24 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
                     );
                 }
             }
-            let (resp, effects) = {
+            let visible = matches!(
+                &msg,
+                ShellMsg::FocusIn { caps: c, program, .. }
+                    if (c | privacy::caps_for(program))
+                        & (caps::PASSWORD | caps::SENSITIVE | caps::TERMINAL)
+                        == 0
+            );
+            let (mut resp, effects) = {
                 let mut engine = lock(&shared.engine);
                 let resp = engine.handle(msg);
                 (resp, engine.take_effects())
             };
+            if visible {
+                let notices = lock(&shared.notices);
+                resp.actions
+                    .extend(notices[announced..].iter().cloned().map(Action::Notice));
+                announced = notices.len();
+            }
             write_frame(&mut *lock(&writer), &Frame::Response { id, resp })?;
             dispatch(shared, effects);
         }
@@ -535,6 +524,7 @@ fn history_worker(
     rx: Receiver<HistoryMsg>,
 ) {
     let Some(mut rec) = open() else {
+        lock(&shared.notices).push(HISTORY_OFF_NOTICE.to_string());
         return;
     };
     refresh(shared, &base, &mut rec);
@@ -594,23 +584,40 @@ fn run(args: Args) -> io::Result<()> {
         log!("啟用行程保護失敗：{e}");
     }
 
-    let english = EnglishLexicon::from_list(&load_text(
-        args.english.as_deref(),
-        "english.txt",
-        SAMPLE_EN,
-    )?)
-    .map_err(|e| invalid("英文字表", e))?;
-    let english = Arc::new(english);
-    let base = MemLexicon::from_tsv(&load_text(
-        args.lexicon.as_deref(),
-        "lexicon.tsv",
-        SAMPLE_LEX,
-    )?)
-    .map_err(|e| invalid("中文詞庫", e))?;
+    let (english_src, sample_english) =
+        load_text(args.english.as_deref(), "english.txt", SAMPLE_EN)?;
+    let english =
+        Arc::new(EnglishLexicon::from_list(&english_src).map_err(|e| invalid("英文字表", e))?);
+    let (lexicon_src, sample_lexicon) =
+        load_text(args.lexicon.as_deref(), "lexicon.tsv", SAMPLE_LEX)?;
+    let (settings, problems) = config::load(&paths::config_dir().join(CONFIG_FILE));
+    for p in &problems {
+        log!("設定檔：{p}");
+    }
+    let base = MemLexicon::from_tsv(&lexicon_src)
+        .map_err(|e| invalid("中文詞庫", e))?
+        .with_exact_matching(!settings.similar_sounds, !settings.wrong_tones);
+
+    let mut notices = Vec::new();
+    if sample_lexicon || sample_english {
+        notices.push(SAMPLE_DATA_NOTICE.to_string());
+    }
+    if !problems.is_empty() {
+        notices.push(format!(
+            "設定檔有 {} 個問題，已忽略：{}",
+            problems.len(),
+            problems[0]
+        ));
+    }
+    notices.extend(take_first_run_tip(&paths::data_dir()));
 
     let model = load_model(&args);
     let cfg = EngineConfig {
         enable_llm: model.name() != NullModel.name(),
+        costs: Costs {
+            typo_fix: settings.typo_fixing,
+            ..Costs::default()
+        },
         ..EngineConfig::default()
     };
     log!("詞庫 {} 筆，語言模型：{}", base.len(), model.name());
@@ -630,6 +637,7 @@ fn run(args: Args) -> io::Result<()> {
         next_ctx: AtomicU64::new(1),
         predictor: worker.handle(),
         history: history_tx,
+        notices: Mutex::new(notices),
     });
 
     {
@@ -644,10 +652,9 @@ fn run(args: Args) -> io::Result<()> {
     }
     if let Some(rx) = history_rx {
         let shared = Arc::clone(&shared);
-        let key_store = args.key_store;
         thread::Builder::new()
             .name("history".into())
-            .spawn(move || history_worker(&shared, || open_history(key_store), base, rx))?;
+            .spawn(move || history_worker(&shared, open_history, base, rx))?;
     }
 
     let endpoint = args.endpoint.unwrap_or_else(paths::ipc_endpoint);
@@ -710,7 +717,6 @@ mod tests {
     use ime_core::llm::LlmJob;
     use ime_protocol::{Action, KeyEvent, NamedKey, Response};
     use std::os::unix::net::UnixStream;
-    use zeroize::Zeroizing;
 
     fn args(v: &[&str]) -> Result<Option<Args>, String> {
         parse_args(v.iter().map(|s| s.to_string()))
@@ -730,8 +736,6 @@ mod tests {
             "--llm-threads",
             "4",
             "--no-history",
-            "--key-store",
-            "file",
         ])
         .unwrap()
         .unwrap();
@@ -739,7 +743,6 @@ mod tests {
         assert_eq!(a.model, Some("m.gguf".into()));
         assert_eq!(a.llm_threads, Some(4));
         assert!(a.no_history && !a.no_llm);
-        assert_eq!(a.key_store, KeyBackend::File);
         assert_eq!(args(&["--help"]), Ok(None));
     }
 
@@ -749,8 +752,7 @@ mod tests {
         assert!(args(&["--llm-threads", "0"]).is_err());
         assert!(args(&["--llm-threads", "x"]).is_err());
         assert!(args(&["--bogus"]).unwrap_err().contains("未知參數"));
-        assert!(args(&["--key-store", "kwallet"]).is_err());
-        assert_eq!(args(&[]).unwrap().unwrap().key_store, KeyBackend::Auto);
+        assert!(args(&["--key-store", "file"]).is_err());
     }
 
     #[test]
@@ -815,6 +817,7 @@ mod tests {
             next_ctx: AtomicU64::new(1),
             predictor: worker.handle(),
             history: None,
+            notices: Mutex::new(Vec::new()),
         });
         (shared, worker)
     }
@@ -884,6 +887,65 @@ mod tests {
             .unwrap();
         let s = Arc::clone(shared);
         (client, thread::spawn(move || serve(&s, server)))
+    }
+
+    fn focus(stream: &mut UnixStream, id: u32, ctx: CtxId, program: &str, caps: u32) -> Response {
+        request(
+            stream,
+            id,
+            ShellMsg::FocusIn {
+                ctx,
+                program: program.into(),
+                caps,
+            },
+        )
+    }
+
+    fn notices_in(r: &Response) -> Vec<&str> {
+        r.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notices_are_announced_once_per_connection_on_a_visible_field() {
+        let (shared, _worker) = shared();
+        lock(&shared.notices).push("甲".into());
+        let (mut client, _handle) = spawn_client(&shared);
+
+        assert!(notices_in(&focus(&mut client, 1, 1, "konsole", 0)).is_empty());
+        assert!(notices_in(&focus(&mut client, 2, 2, "kate", caps::PASSWORD)).is_empty());
+        assert_eq!(notices_in(&focus(&mut client, 3, 3, "kate", 0)), ["甲"]);
+        assert!(notices_in(&focus(&mut client, 4, 3, "kate", 0)).is_empty());
+
+        lock(&shared.notices).push("乙".into());
+        assert_eq!(notices_in(&focus(&mut client, 5, 3, "kate", 0)), ["乙"]);
+
+        let (mut other, _handle) = spawn_client(&shared);
+        assert_eq!(
+            notices_in(&focus(&mut other, 1, 1, "kate", 0)),
+            ["甲", "乙"]
+        );
+    }
+
+    #[test]
+    fn a_history_that_cannot_open_leaves_a_notice() {
+        let (shared, _worker) = shared();
+        let (_tx, rx) = mpsc::channel();
+        let h = spawn_history(&shared, || None, rx);
+        h.join().unwrap();
+        assert_eq!(*lock(&shared.notices), [HISTORY_OFF_NOTICE]);
+    }
+
+    #[test]
+    fn the_first_run_tip_is_given_once() {
+        let dir = TempDir::new();
+        assert_eq!(take_first_run_tip(&dir.0).as_deref(), Some(FIRST_RUN_TIP));
+        assert_eq!(take_first_run_tip(&dir.0), None);
     }
 
     fn type_keys(stream: &mut UnixStream, ctx: CtxId, keys: &str) -> Response {
@@ -1309,6 +1371,7 @@ mod tests {
             next_ctx: AtomicU64::new(1),
             predictor: shared.predictor.clone(),
             history: Some(tx.clone()),
+            notices: Mutex::new(Vec::new()),
         });
         let (mut client, handle) = spawn_client(&shared);
         write_frame(
@@ -1350,58 +1413,5 @@ mod tests {
         let n = Arc::new(AtomicUsize::new(1));
         drop(ConnGuard(Arc::clone(&n)));
         assert_eq!(n.load(Ordering::SeqCst), 0);
-    }
-
-    struct FakeSystem(Option<[u8; 32]>, AtomicUsize);
-
-    impl KeyStore for FakeSystem {
-        fn get_or_create(&self, _: &str) -> io::Result<Key> {
-            self.1.fetch_add(1, Ordering::Relaxed);
-            self.0
-                .map(Zeroizing::new)
-                .ok_or_else(|| io::Error::other("no secret service"))
-        }
-    }
-
-    fn system(key: Option<[u8; 32]>) -> FakeSystem {
-        FakeSystem(key, AtomicUsize::new(0))
-    }
-
-    #[test]
-    fn auto_key_prefers_an_existing_file_key() {
-        let dir = TempDir::new();
-        let file = FileKeyStore::new(&dir.0);
-        let want = file.get_or_create(HISTORY_KEY).unwrap();
-        let sys = system(Some([9; 32]));
-        assert_eq!(auto_key(&file, &sys, true).unwrap(), want);
-        assert_eq!(sys.1.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn auto_key_uses_the_system_store_when_it_works() {
-        let dir = TempDir::new();
-        let file = FileKeyStore::new(&dir.0);
-        assert_eq!(
-            *auto_key(&file, &system(Some([9; 32])), false).unwrap(),
-            [9; 32]
-        );
-        assert!(!file.has(HISTORY_KEY));
-    }
-
-    #[test]
-    fn auto_key_falls_back_to_a_file_on_a_fresh_install() {
-        let dir = TempDir::new();
-        let file = FileKeyStore::new(&dir.0);
-        let k = auto_key(&file, &system(None), false).unwrap();
-        assert!(file.has(HISTORY_KEY));
-        assert_eq!(file.get_or_create(HISTORY_KEY).unwrap(), k);
-    }
-
-    #[test]
-    fn auto_key_refuses_to_replace_the_key_of_existing_history() {
-        let dir = TempDir::new();
-        let file = FileKeyStore::new(&dir.0);
-        assert!(auto_key(&file, &system(None), true).is_err());
-        assert!(!file.has(HISTORY_KEY));
     }
 }

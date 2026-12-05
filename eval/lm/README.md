@@ -37,15 +37,3 @@
 eval/lm/run.sh senti-ime-0.8B /path/to/senti-ime-0.8B-Q8_0.gguf
 eval/lm/run.sh Qwen3.5-0.8B data/models/Qwen3.5-0.8B-Q8_0.gguf
 ```
-
-## GGUF 相容層
-
-`baihufox/senti-ime-0.8B-GGUF` 的 metadata 與權重不一致：`qwen35.block_count = 25` 且 `nextn_predict_layers = 1`，但檔案沒有第 25 個區塊（`blk.24`）的權重；`recurrent_layers` 陣列也是 25 筆。內建 llama.cpp（`llama-cpp-2 0.1.161`）會因此拒絕載入。
-
-`ime-predictor` 的 `gguf_compat` 模組在載入前檢查這種情況（`nextn_predict_layers > 0` 但 MTP 區塊的權重不存在），並在 `$XDG_CACHE_HOME/senti-ime/gguf-compat/`（預設 `~/.cache/senti-ime/gguf-compat/`）產生修正副本：
-
-- `block_count` 改為 24，`nextn_predict_layers` 改為 0（同長度的原地改寫）。
-- `attention.recurrent_layers` 改名為 `attention.recurrent_ignore`，載入器改用 `full_attention_interval` 推導層型態；修正前會先驗證陣列與推導結果一致，不一致則拒絕。
-- 權重與張量偏移不變，原始檔不會被修改。
-
-修正副本只有 7 個位元組與原檔不同。使用修正副本與使用手動修補的副本，基準測試的逐題輸出完全相同。

@@ -292,10 +292,6 @@ pub fn harden_process() -> io::Result<()> {
     Ok(())
 }
 
-pub trait KeyStore: Send + Sync {
-    fn get_or_create(&self, name: &str) -> io::Result<Key>;
-}
-
 fn check_name(name: &str) -> io::Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
@@ -344,50 +340,6 @@ fn secret_options() -> std::fs::OpenOptions {
     opts
 }
 
-#[cfg(feature = "keyring")]
-pub struct SystemKeyStore {
-    service: String,
-}
-
-#[cfg(feature = "keyring")]
-impl SystemKeyStore {
-    pub fn new() -> Self {
-        Self::with_service(APP)
-    }
-
-    pub fn with_service(service: impl Into<String>) -> Self {
-        SystemKeyStore {
-            service: service.into(),
-        }
-    }
-}
-
-#[cfg(feature = "keyring")]
-impl Default for SystemKeyStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "keyring")]
-impl KeyStore for SystemKeyStore {
-    fn get_or_create(&self, name: &str) -> io::Result<Key> {
-        check_name(name)?;
-        let origin = format!("系統金鑰庫 {}/{name}", self.service);
-        let entry = keyring::Entry::new(&self.service, name).map_err(io::Error::other)?;
-        match entry.get_secret() {
-            Ok(bytes) => return to_key(Zeroizing::new(bytes), &origin),
-            Err(keyring::Error::NoEntry) => {}
-            Err(e) => return Err(io::Error::other(e)),
-        }
-        entry.set_secret(&*new_key()?).map_err(io::Error::other)?;
-        to_key(
-            Zeroizing::new(entry.get_secret().map_err(io::Error::other)?),
-            &origin,
-        )
-    }
-}
-
 pub struct FileKeyStore {
     pub dir: PathBuf,
 }
@@ -433,10 +385,8 @@ impl FileKeyStore {
         Read::take(&mut f, KEY_LEN as u64 + 1).read_to_end(&mut bytes)?;
         to_key(bytes, &path.display().to_string()).map(Some)
     }
-}
 
-impl KeyStore for FileKeyStore {
-    fn get_or_create(&self, name: &str) -> io::Result<Key> {
+    pub fn get_or_create(&self, name: &str) -> io::Result<Key> {
         check_name(name)?;
         let path = self.path(name);
         if let Some(k) = self.read(&path)? {
@@ -564,19 +514,6 @@ mod tests {
         assert_eq!(mode(&keys), 0o700);
         assert_eq!(mode(&keys.join("history.key")), 0o600);
         assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 1);
-    }
-
-    #[cfg(feature = "keyring")]
-    #[test]
-    #[ignore = "需要可用的系統金鑰庫（Secret Service / Keychain / Credential Manager）"]
-    fn system_key_store_round_trip() {
-        let store = SystemKeyStore::with_service(format!("{APP}-test-{}", std::process::id()));
-        let a = store.get_or_create("history").unwrap();
-        assert_eq!(a, store.get_or_create("history").unwrap());
-        keyring::Entry::new(&store.service, "history")
-            .unwrap()
-            .delete_credential()
-            .unwrap();
     }
 
     #[cfg(unix)]

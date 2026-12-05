@@ -21,7 +21,9 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo check --workspace --locked --features ime-daemon/llama
       - run: scripts/fetch_lexicon.sh "$RUNNER_TEMP/senti-ime"
-      - run: cargo run --release --locked -q -p ime-cli -- eval eval/cases.tsv
+      - run: |
+          cargo run --release --locked -q -p ime-cli -- eval eval/cases.tsv
+          cargo run --release --locked -q -p ime-cli -- eval eval/homophones.tsv
         env:
           IME_LEXICON: ${{ runner.temp }}/senti-ime/lexicon.tsv
           IME_ENGLISH: ${{ runner.temp }}/senti-ime/english.txt
@@ -33,7 +35,6 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          ignore: RUSTSEC-2026-0370,RUSTSEC-2026-0371,RUSTSEC-2026-0372
 
   fcitx5:
     runs-on: ubuntu-latest

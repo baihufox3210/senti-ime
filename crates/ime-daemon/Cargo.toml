@@ -13,10 +13,7 @@ ime-protocol.workspace = true
 ime-core.workspace = true
 ime-predictor.workspace = true
 ime-history.workspace = true
-ime-platform = { workspace = true, features = ["keyring"] }
+ime-platform.workspace = true
 
 [features]
 llama = ["ime-predictor/llama"]
-
-[dev-dependencies]
-zeroize.workspace = true

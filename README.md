@@ -15,12 +15,13 @@ A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the D
 
 - **Mixed typing**: typing `hello su3cl3` gives "hello 你好". The engine decides which keys are English words and which are Zhuyin.
 - **Whole-sentence conversion**: picks the most fluent sentence from word frequencies and context, and remembers the characters you choose.
+- **Context-aware candidates** (no language model needed): the candidate list is ordered by the words around the one you are fixing, including text already in the document, and by what you chose recently. Homophones with the same dictionary frequency (在/再) are told apart by how many dictionary words use each character. Recent choices count more than old ones (the weight halves every 60 days).
 - **Language model assistance** (optional): runs a GGUF model locally through llama.cpp to refine character choices, and shows a gray ghost-text hint after the cursor for what you may type next. A hint appears only when the model is confident enough.
 - **English candidates**: ships with a frequency-ranked word list of about 47,000 words. Press `↓` on an English word to list spelling fixes (teh → the), inflections (go → went) and completions (hel → hello).
 - **Context-aware English**: finished English words are passed to the language model, which fixes inflections and commonly confused words from context, for example "I go to school yesterday" → went and "their is a cat" → there. Press Backspace to undo. Sentence starts and `i` are capitalized automatically.
 - **Full-width punctuation**: like Microsoft Zhuyin, use `Ctrl` plus a punctuation key (`Ctrl` `Shift` for symbols that need Shift). Plain punctuation keys stay half-width.
 - **Typo tolerance**: wrong tones, similar sounds (ㄓ/ㄗ, ㄣ/ㄥ … see `data/zh/fuzzy.txt`), adjacent-key slips and one extra or missing key are all recovered automatically. Correctly typed readings always win.
-- **Personalization**: ranking adapts to the words you choose, remembers words you often put together (for example "他" is often followed by "在"), and learns new words you compose yourself, such as names. Input history is encrypted before it is written to disk. Input in password fields, terminals and password managers is never recorded, and history is kept for 180 days.
+- **Personalization**: ranking adapts to the words you choose, remembers words you often put together (for example "他" is often followed by "在"), and learns new words you compose yourself, such as names. Input history is encrypted before it is written to disk. Input in password fields, terminals and password managers is never recorded, and history is kept for 180 days. Terminals and password managers are recognised both by the flags fcitx5 reports and by program name (`data/privacy.txt`), because many terminals do not set the terminal flag.
 
 ## Installation
 
@@ -58,6 +59,8 @@ systemctl --user enable --now senti-ime-daemon
 
 scripts/fetch_lexicon.sh
 ```
+
+On a machine without network access, download the three files listed by `scripts/fetch_lexicon.sh --help` on another machine, copy them into one folder and run `scripts/fetch_lexicon.sh --from FOLDER`. The checksums are still verified.
 
 Put the language model at `~/.local/share/senti-ime/models/model.gguf`. Use `Qwen3.5-0.8B-Q8_0.gguf` from [unsloth/Qwen3.5-0.8B-GGUF](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF): the ggml-org build merges `ssm_alpha` and `ssm_beta` into a single tensor, which the bundled llama.cpp cannot load. Without a model the input method still works, just without model assistance.
 
@@ -114,9 +117,28 @@ Daemon options (`senti-ime-daemon --help`):
 | `--llm-threads N` | Threads used by the language model |
 | `--no-llm` | Disable the language model |
 | `--no-history` | Disable input history |
-| `--key-store auto\|system\|file` | Where the history key is stored, see below |
 
 To change the systemd service arguments, run `systemctl --user edit senti-ime-daemon`.
+
+### Settings file
+
+`~/.config/senti-ime/config` (optional, restart the daemon after editing) turns the typo tolerance on or off. Every switch is `on` by default:
+
+```
+similar_sounds = on   # ㄓ/ㄗ, ㄣ/ㄥ … (data/zh/fuzzy.txt)
+wrong_tones = on      # accept a syllable typed with the wrong tone
+typo_fixing = on      # adjacent-key slips and one extra or missing key
+```
+
+Lines starting with `#` are comments. A line the daemon cannot understand is ignored and reported in a notification.
+
+### fcitx5 settings
+
+In the fcitx5 configuration tool, the "Senti 注音" entry has a "Show key hints under the candidate list" switch (on by default).
+
+### Notifications
+
+The daemon sends a desktop notification (through fcitx5) when something needs your attention: only the sample lexicon is installed, the input history is disabled because the key could not be obtained, or the settings file has a problem. The first time the daemon runs it also shows a short list of the main keys. Nothing is shown in password fields or terminals.
 
 ### Data file locations
 
@@ -132,11 +154,7 @@ See `data/zh/lexicon.sample.tsv` and `data/en/words.sample.txt` for the formats.
 
 ### History key
 
-The input history (`~/.local/share/senti-ime/history.log`) is encrypted with ChaCha20-Poly1305. The key location depends on `--key-store`:
-
-- `auto` (default): uses the file key if one already exists; otherwise uses the system keyring (Secret Service, for example KWallet, GNOME Keyring or KeePassXC). If the keyring is unavailable and no history exists yet, the key is stored in `~/.config/senti-ime/keys/` (mode 0600). If history already encrypted with the system keyring exists, history is disabled rather than generating a new key.
-- `system`: system keyring only.
-- `file`: file key only.
+The input history (`~/.local/share/senti-ime/history.log`) is encrypted with ChaCha20-Poly1305. The key is created automatically on first run in `~/.config/senti-ime/keys/` (mode 0600); there is nothing to set up.
 
 ## Development
 
@@ -149,6 +167,9 @@ IME_LLAMA_MODEL=$PWD/data/models/Qwen3.5-0.8B-Q8_0.gguf \
   cargo test --release -p ime-predictor --features llama -- --ignored --test-threads=1
 
 IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv cargo run -p ime-cli -- nbest 3 su3cl3
+
+IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv IME_ENGLISH=~/.local/share/senti-ime/english.txt \
+  cargo run --release -p ime-cli -- eval eval/homophones.tsv
 ```
 
 | Crate | Content |

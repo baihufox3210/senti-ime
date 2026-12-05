@@ -10,14 +10,25 @@ da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a  word.csv
 5351ff405b1126ef555791dd4d9798a48e3e9a501a9fc481a9da957752cfb458  en_50k.txt"
 
 usage() {
-    echo "用法：$0 [目標目錄]" >&2
+    echo "用法：$0 [--from 資料夾] [目標目錄]" >&2
     echo "  下載 libchewing-data $CHEWING（LGPL-2.1-or-later）與 FrequencyWords（CC-BY-SA-4.0）" >&2
     echo "  轉換成 lexicon.tsv 與 english.txt 後安裝" >&2
+    echo "  --from 資料夾：不連網，改用該資料夾裡事先下載好的 tsi.csv、word.csv、en_50k.txt" >&2
     echo "  未指定目錄時安裝到 \${XDG_DATA_HOME:-~/.local/share}/senti-ime" >&2
     echo "  打包時可指定 \"\$pkgdir/usr/share/senti-ime\"" >&2
+    echo "  需要的檔案網址：" >&2
+    echo "    $CHEWING_BASE/tsi.csv" >&2
+    echo "    $CHEWING_BASE/word.csv" >&2
+    echo "    $FREQWORDS_URL" >&2
     exit 2
 }
 
+offline=
+if [[ ${1-} == --from ]]; then
+    [[ $# -ge 2 && -d $2 ]] || usage
+    offline=$2
+    shift 2
+fi
 [[ $# -le 1 ]] || usage
 [[ ${1-} != -h && ${1-} != --help ]] || usage
 
@@ -34,7 +45,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 fetch() {
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/$1" "$2"
+    if [[ -n $offline ]]; then
+        [[ -f $offline/$1 ]] || { echo "找不到 $offline/$1" >&2; exit 1; }
+        cp "$offline/$1" "$tmp/$1"
+    else
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/$1" "$2"
+    fi
 }
 fetch tsi.csv "$CHEWING_BASE/tsi.csv"
 fetch word.csv "$CHEWING_BASE/word.csv"
