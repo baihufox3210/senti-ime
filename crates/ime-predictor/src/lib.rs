@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+pub mod gguf_compat;
+
 #[cfg(feature = "llama")]
 pub mod llama;
 

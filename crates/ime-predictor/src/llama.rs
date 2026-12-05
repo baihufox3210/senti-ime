@@ -95,8 +95,13 @@ impl LlamaModel {
             return Err(format!("找不到模型檔：{}", cfg.model_path.display()).into());
         }
         let backend = backend()?;
+        let model_path = crate::gguf_compat::ensure_compatible(
+            &cfg.model_path,
+            &crate::gguf_compat::default_cache_dir(),
+        )
+        .map_err(|e| format!("準備模型檔失敗：{e}"))?;
         let params = LlamaModelParams::default().with_n_gpu_layers(cfg.n_gpu_layers);
-        let model = Box::new(Model::load_from_file(backend, &cfg.model_path, &params)?);
+        let model = Box::new(Model::load_from_file(backend, &model_path, &params)?);
 
         let n_ctx = cfg.n_ctx.max(MIN_CTX);
         let threads = cfg.n_threads.max(1);
