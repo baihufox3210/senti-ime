@@ -312,15 +312,19 @@ impl MemLexicon {
         }
     }
 
-    fn tone_penalty(&self, typed: &[Syllable], key: &[Syllable]) -> Option<f32> {
+    fn tone_penalty(&self, typed: &[Syllable], key: &[Syllable], fuzzy: bool) -> Option<f32> {
         let mut total = 0.0;
+        let mut wrong = 0;
         for (q, k) in typed.iter().zip(key.iter()) {
             total += match () {
                 _ if q.tone == k.tone => 0.0,
                 _ if q.is_pending() => PENDING_PENALTY,
                 _ if key.len() > 1 && k.tone == Some(Tone::T5) => NEUTRAL_TONE_PENALTY,
-                _ if self.exact_tones => return None,
-                _ => FUZZY_TONE_PENALTY,
+                _ if self.exact_tones || fuzzy || wrong > 0 => return None,
+                _ => {
+                    wrong += 1;
+                    FUZZY_TONE_PENALTY
+                }
             };
         }
         Some(total)
@@ -452,7 +456,7 @@ impl Lexicon for MemLexicon {
         for (map, variants) in indexes {
             for &(query, extra) in &queries {
                 for key in variants.get(query).into_iter().flatten() {
-                    let Some(penalty) = self.tone_penalty(syls, key) else {
+                    let Some(penalty) = self.tone_penalty(syls, key, extra > 0.0) else {
                         continue;
                     };
                     self.accumulate(map, key, extra + penalty, &mut best);
@@ -879,6 +883,15 @@ mod tests {
         assert_eq!(texts(&lex.lookup(&syls("ㄗ"))), vec!["資", "知"]);
         assert!(lex.has_prefix(&syls("ㄗ")));
         assert!(lex.has_prefix(&syls("ㄗ ㄉㄠˋ")));
+    }
+
+    #[test]
+    fn tolerances_do_not_stack_within_a_word() {
+        let lex = MemLexicon::from_tsv("偏離\tㄆㄧㄢ ㄌㄧˊ\t10\n天氣\tㄊㄧㄢ ㄑㄧˋ\t10\n").unwrap();
+        assert_eq!(texts(&lex.lookup(&syls("ㄆㄧㄢ ㄋㄧˊ"))), vec!["偏離"]);
+        assert!(lex.lookup(&syls("ㄆㄧㄢˋ ㄋㄧˊ")).is_empty());
+        assert_eq!(texts(&lex.lookup(&syls("ㄊㄧㄢˋ ㄑㄧˋ"))), vec!["天氣"]);
+        assert!(lex.lookup(&syls("ㄊㄧㄢˋ ㄑㄧˇ")).is_empty());
     }
 
     #[test]
