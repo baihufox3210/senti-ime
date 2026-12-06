@@ -10,3 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 ime-core.workspace = true
+ime-protocol.workspace = true
+ime-predictor = { workspace = true, optional = true }
+
+[features]
+llama = ["dep:ime-predictor", "ime-predictor/llama"]
+vulkan = ["llama", "ime-predictor/vulkan"]

@@ -213,6 +213,19 @@ impl Decoder {
         locks: &[Lock],
         k: usize,
     ) -> Vec<Vec<Segment>> {
+        self.nbest_scored(spans, lex, locks, k)
+            .into_iter()
+            .map(|(_, sent)| sent)
+            .collect()
+    }
+
+    pub fn nbest_scored(
+        &self,
+        spans: &[Span],
+        lex: &dyn Lexicon,
+        locks: &[Lock],
+        k: usize,
+    ) -> Vec<(f32, Vec<Segment>)> {
         if k == 0 {
             return Vec::new();
         }
@@ -666,7 +679,7 @@ fn run_nbest(
     out
 }
 
-fn combine(parts: &[Vec<Path>], k: usize) -> Vec<Vec<Segment>> {
+fn combine(parts: &[Vec<Path>], k: usize) -> Vec<(f32, Vec<Segment>)> {
     if parts.iter().any(Vec::is_empty) {
         return Vec::new();
     }
@@ -685,14 +698,18 @@ fn combine(parts: &[Vec<Path>], k: usize) -> Vec<Vec<Segment>> {
     let mut seen: HashSet<Vec<usize>> = HashSet::from([start]);
     let mut out = Vec::new();
 
-    while let Some(Ranked { item: idx, .. }) = heap.pop() {
-        out.push(
+    while let Some(Ranked {
+        item: idx, cost, ..
+    }) = heap.pop()
+    {
+        out.push((
+            cost,
             parts
                 .iter()
                 .zip(&idx)
                 .flat_map(|(p, &i)| p[i].segments.iter().cloned())
                 .collect(),
-        );
+        ));
         if out.len() == k {
             break;
         }

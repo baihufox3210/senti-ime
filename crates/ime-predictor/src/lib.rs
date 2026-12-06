@@ -4,14 +4,23 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "llama")]
 pub mod llama;
 
 pub trait LanguageModel: Send {
     fn score(&mut self, context: &str, candidates: &[String]) -> Option<Vec<f32>>;
-    fn predict(&mut self, text: &str, max_chars: usize, min_prob: f32) -> Option<String>;
+    fn predict(
+        &mut self,
+        text: &str,
+        max_chars: usize,
+        min_prob: f32,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<String>;
     fn name(&self) -> &str;
+
+    fn warm_up(&mut self) {}
 }
 
 pub struct NullModel;
@@ -21,7 +30,7 @@ impl LanguageModel for NullModel {
         None
     }
 
-    fn predict(&mut self, _: &str, _: usize, _: f32) -> Option<String> {
+    fn predict(&mut self, _: &str, _: usize, _: f32, _: &dyn Fn() -> bool) -> Option<String> {
         None
     }
 
@@ -33,22 +42,27 @@ impl LanguageModel for NullModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PredictorConfig {
     pub switch_margin: f32,
+    pub min_switch_margin: f32,
     pub ghost_max_chars: usize,
     pub ghost_min_prob: f32,
     pub max_context_chars: usize,
+    pub debounce: Duration,
 }
 
 impl Default for PredictorConfig {
     fn default() -> Self {
         PredictorConfig {
             switch_margin: 2.0,
+            min_switch_margin: 1.0,
             ghost_max_chars: 8,
             ghost_min_prob: 0.3,
             max_context_chars: 200,
+            debounce: Duration::from_millis(100),
         }
     }
 }
 
+const NEUTRAL_CONTEXT: &str = "說：「";
 const STOP_AFTER: &[char] = &['。', '！', '？', '!', '?', '…'];
 const STOP_BEFORE: &[char] = &['\n', '\r', '，', '、', '；', '：', ',', ';', ':'];
 
@@ -113,7 +127,17 @@ impl Predictor {
         self.model.name()
     }
 
-    fn pick(&mut self, context: &str, candidates: &[String]) -> Option<usize> {
+    fn margin(&self, job: &LlmJob, i: usize) -> f32 {
+        match (job.cost(0), job.cost(i)) {
+            (Some(c0), Some(ci)) => {
+                (self.cfg.min_switch_margin + (ci - c0).max(0.0)).min(self.cfg.switch_margin)
+            }
+            _ => self.cfg.switch_margin,
+        }
+    }
+
+    fn pick(&mut self, context: &str, job: &LlmJob) -> Option<usize> {
+        let candidates = &job.candidates;
         if candidates.len() < 2 {
             return None;
         }
@@ -121,18 +145,31 @@ impl Predictor {
         if scores.len() != candidates.len() || !scores[0].is_finite() {
             return None;
         }
-        let (best, top) = scores
+        scores
             .iter()
             .enumerate()
             .skip(1)
-            .filter(|(_, s)| s.is_finite())
-            .max_by(|a, b| a.1.total_cmp(b.1))?;
-        (top - scores[0] >= self.cfg.switch_margin).then_some(best)
+            .filter(|&(i, s)| s.is_finite() && s - scores[0] >= self.margin(job, i))
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
     }
 
     pub fn run(&mut self, job: &LlmJob) -> LlmResult {
+        self.run_until(job, &|| false)
+            .unwrap_or_else(|| LlmResult::empty(job))
+    }
+
+    pub fn run_until(&mut self, job: &LlmJob, stale: &dyn Fn() -> bool) -> Option<LlmResult> {
         let context = tail(&job.context, self.cfg.max_context_chars);
-        let best = self.pick(context, &job.candidates);
+        let scoring = if context.trim().is_empty() {
+            NEUTRAL_CONTEXT
+        } else {
+            context
+        };
+        let best = self.pick(scoring, job);
+        if stale() {
+            return None;
+        }
         let ghost = if job.want_prediction && self.cfg.ghost_max_chars > 0 {
             job.candidates
                 .get(best.unwrap_or(0))
@@ -142,6 +179,7 @@ impl Predictor {
                         &text,
                         self.cfg.ghost_max_chars,
                         self.cfg.ghost_min_prob,
+                        stale,
                     )?;
                     trim_prediction(&raw, self.cfg.ghost_max_chars)
                 })
@@ -150,18 +188,22 @@ impl Predictor {
         } else {
             None
         };
-        LlmResult {
+        if stale() {
+            return None;
+        }
+        Some(LlmResult {
             best,
             ghost,
             ..LlmResult::empty(job)
-        }
+        })
     }
 }
 
 #[derive(Default)]
 struct Queue {
-    pending: HashMap<CtxId, LlmJob>,
+    pending: HashMap<CtxId, (LlmJob, Instant)>,
     order: Vec<CtxId>,
+    latest: HashMap<CtxId, u64>,
     closed: bool,
 }
 
@@ -182,11 +224,17 @@ impl PredictorWorker {
         let shared = Arc::new(Shared::default());
         let (tx, results): (Sender<LlmResult>, _) = mpsc::channel();
         let worker = Arc::clone(&shared);
+        let debounce = predictor.config().debounce;
         let handle = std::thread::Builder::new()
             .name("ime-predictor".into())
             .spawn(move || {
-                while let Some(job) = worker.next() {
-                    if tx.send(predictor.run(&job)).is_err() {
+                predictor.model.warm_up();
+                while let Some(job) = worker.next(debounce) {
+                    let stale = || !worker.is_current(&job);
+                    let Some(res) = predictor.run_until(&job, &stale) else {
+                        continue;
+                    };
+                    if tx.send(res).is_err() {
                         break;
                     }
                 }
@@ -243,8 +291,10 @@ impl Shared {
         if q.closed {
             return;
         }
-        if q.pending.insert(job.ctx, job.clone()).is_none() {
-            q.order.push(job.ctx);
+        let ctx = job.ctx;
+        q.latest.insert(ctx, job.generation);
+        if q.pending.insert(ctx, (job, Instant::now())).is_none() {
+            q.order.push(ctx);
         }
         drop(q);
         self.ready.notify_one();
@@ -254,26 +304,52 @@ impl Shared {
         let mut q = self.lock();
         q.pending.remove(&ctx);
         q.order.retain(|c| *c != ctx);
+        q.latest.remove(&ctx);
+    }
+
+    fn is_current(&self, job: &LlmJob) -> bool {
+        self.lock().latest.get(&job.ctx) == Some(&job.generation)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn next(&self) -> Option<LlmJob> {
+    fn next(&self, debounce: Duration) -> Option<LlmJob> {
         let mut q = self.lock();
         loop {
             if q.closed {
                 return None;
             }
-            if !q.order.is_empty() {
-                let ctx = q.order.remove(0);
-                if let Some(job) = q.pending.remove(&ctx) {
+            let now = Instant::now();
+            let mut wait: Option<Duration> = None;
+            let due = q.order.iter().position(|c| {
+                let Some((_, at)) = q.pending.get(c) else {
+                    return false;
+                };
+                let left = (*at + debounce).saturating_duration_since(now);
+                if left.is_zero() {
+                    return true;
+                }
+                wait = Some(wait.map_or(left, |w| w.min(left)));
+                false
+            });
+            if let Some(pos) = due {
+                let ctx = q.order.remove(pos);
+                if let Some((job, _)) = q.pending.remove(&ctx) {
                     return Some(job);
                 }
                 continue;
             }
-            q = self.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
+            q = match wait {
+                Some(d) => {
+                    self.ready
+                        .wait_timeout(q, d)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self.ready.wait(q).unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 }
@@ -309,7 +385,7 @@ impl LanguageModel for FakeModel {
         )
     }
 
-    fn predict(&mut self, _: &str, _: usize, _: f32) -> Option<String> {
+    fn predict(&mut self, _: &str, _: usize, _: f32, _: &dyn Fn() -> bool) -> Option<String> {
         self.ghost.clone()
     }
 
@@ -329,6 +405,7 @@ mod tests {
             generation: 3,
             context: String::new(),
             candidates: c.iter().map(|s| s.to_string()).collect(),
+            costs: vec![],
             want_prediction: false,
         }
     }
@@ -355,7 +432,13 @@ mod tests {
             self.scores.clone()
         }
 
-        fn predict(&mut self, text: &str, _: usize, _: f32) -> Option<String> {
+        fn predict(
+            &mut self,
+            text: &str,
+            _: usize,
+            _: f32,
+            _: &dyn Fn() -> bool,
+        ) -> Option<String> {
             self.seen.lock().unwrap().push(format!("predict:{text}"));
             self.ghost.clone()
         }
@@ -391,6 +474,22 @@ mod tests {
             fake(&[("敢", 5.0)], None).run(&job(&["感", "敢"])).best,
             Some(1)
         );
+    }
+
+    #[test]
+    fn close_decoder_costs_lower_the_margin() {
+        let mut j = job(&["片你的", "騙你的", "遍你的"]);
+        j.costs = vec![Some(10.0), Some(10.1), Some(14.0)];
+        let (mut p, _) = scripted(Some(vec![-28.5, -27.0, -27.2]), None);
+        assert_eq!(p.run(&j).best, Some(1));
+
+        j.costs = vec![Some(10.0), Some(13.0), Some(14.0)];
+        let (mut p, _) = scripted(Some(vec![-28.5, -27.0, -27.2]), None);
+        assert_eq!(p.run(&j).best, None);
+
+        j.costs = vec![Some(10.0), None, None];
+        let (mut p, _) = scripted(Some(vec![-28.5, -27.0, -27.2]), None);
+        assert_eq!(p.run(&j).best, None);
     }
 
     #[test]
@@ -487,7 +586,13 @@ mod tests {
             fn score(&mut self, _: &str, _: &[String]) -> Option<Vec<f32>> {
                 None
             }
-            fn predict(&mut self, _: &str, _: usize, min_prob: f32) -> Option<String> {
+            fn predict(
+                &mut self,
+                _: &str,
+                _: usize,
+                min_prob: f32,
+                _: &dyn Fn() -> bool,
+            ) -> Option<String> {
                 *self.0.lock().unwrap() = Some(min_prob);
                 None
             }
@@ -605,7 +710,7 @@ mod tests {
             Some(vec![0.0; c.len()])
         }
 
-        fn predict(&mut self, _: &str, _: usize, _: f32) -> Option<String> {
+        fn predict(&mut self, _: &str, _: usize, _: f32, _: &dyn Fn() -> bool) -> Option<String> {
             None
         }
 
@@ -621,7 +726,10 @@ mod tests {
             Box::new(Slow {
                 gate: Arc::clone(&gate),
             }),
-            PredictorConfig::default(),
+            PredictorConfig {
+                debounce: Duration::ZERO,
+                ..PredictorConfig::default()
+            },
         ));
         let mk = |ctx, generation| LlmJob {
             ctx,
@@ -639,7 +747,7 @@ mod tests {
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
 
-        let got: Vec<(CtxId, u64)> = (0..3)
+        let got: Vec<(CtxId, u64)> = (0..2)
             .map(|_| {
                 let r = worker
                     .results()
@@ -648,13 +756,82 @@ mod tests {
                 (r.ctx, r.generation)
             })
             .collect();
-        assert_eq!(got, [(1, 1), (1, 5), (2, 1)]);
+        assert_eq!(got, [(1, 5), (2, 1)]);
         assert!(
             worker
                 .results()
                 .recv_timeout(Duration::from_millis(100))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn worker_waits_for_typing_to_pause() {
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(NullModel),
+            PredictorConfig {
+                debounce: Duration::from_millis(200),
+                ..PredictorConfig::default()
+            },
+        ));
+        for g in 1..=4 {
+            worker.submit(LlmJob {
+                generation: g,
+                ..job(&["a"])
+            });
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(r.generation, 4);
+        assert!(
+            worker
+                .results()
+                .recv_timeout(Duration::from_millis(300))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stale_ghost_stops_early() {
+        struct Counting(Arc<Mutex<usize>>);
+        impl LanguageModel for Counting {
+            fn score(&mut self, _: &str, _: &[String]) -> Option<Vec<f32>> {
+                None
+            }
+            fn predict(
+                &mut self,
+                _: &str,
+                _: usize,
+                _: f32,
+                stop: &dyn Fn() -> bool,
+            ) -> Option<String> {
+                while !stop() {
+                    *self.0.lock().unwrap() += 1;
+                }
+                Some("x".into())
+            }
+            fn name(&self) -> &str {
+                "counting"
+            }
+        }
+        let steps = Arc::new(Mutex::new(0));
+        let mut p = Predictor::new(
+            Box::new(Counting(Arc::clone(&steps))),
+            PredictorConfig::default(),
+        );
+        let mut j = job(&["a"]);
+        j.want_prediction = true;
+        let calls = Mutex::new(0);
+        let stale = || {
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            *n > 3
+        };
+        assert_eq!(p.run_until(&j, &stale), None);
+        assert!(*steps.lock().unwrap() <= 3);
     }
 
     #[test]

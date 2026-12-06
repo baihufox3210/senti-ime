@@ -140,6 +140,7 @@ fn main() {
                 generation: i as u64 + 1,
                 context: r.ctx.clone(),
                 candidates: r.cands.clone(),
+                costs: vec![],
                 want_prediction: false,
             };
             let t = Instant::now();
@@ -164,6 +165,7 @@ fn main() {
                 generation: i as u64 + 1,
                 context: g.ctx.clone(),
                 candidates: vec![String::new()],
+                costs: vec![],
                 want_prediction: true,
             };
             let t = Instant::now();

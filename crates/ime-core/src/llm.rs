@@ -1,12 +1,19 @@
 use ime_protocol::CtxId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LlmJob {
     pub ctx: CtxId,
     pub generation: u64,
     pub context: String,
     pub candidates: Vec<String>,
+    pub costs: Vec<Option<f32>>,
     pub want_prediction: bool,
+}
+
+impl LlmJob {
+    pub fn cost(&self, i: usize) -> Option<f32> {
+        self.costs.get(i).copied().flatten()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +63,7 @@ mod tests {
             generation: 3,
             context: "今天天氣".into(),
             candidates: vec!["很好".into(), "很糟".into()],
+            costs: vec![],
             want_prediction: true,
         }
     }

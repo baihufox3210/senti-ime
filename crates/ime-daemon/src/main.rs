@@ -55,6 +55,7 @@ const USAGE: &str = "\
   --model FILE        GGUF 語言模型（需 llama 功能；也可用 IME_LLAMA_MODEL，
                       預設在資料目錄找 models/model.gguf）
   --llm-threads N     語言模型使用的執行緒數
+  --gpu-layers N      放到顯卡的模型層數（需 vulkan 功能，預設全部，0 為只用 CPU）
   --endpoint PATH     IPC 位址
   --no-llm            停用語言模型
   --no-history        停用輸入紀錄
@@ -77,6 +78,7 @@ struct Args {
     english: Option<PathBuf>,
     model: Option<PathBuf>,
     llm_threads: Option<i32>,
+    gpu_layers: Option<u32>,
     endpoint: Option<String>,
     no_llm: bool,
     no_history: bool,
@@ -100,6 +102,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
                         .ok()
                         .filter(|n: &i32| *n > 0)
                         .ok_or_else(|| format!("--llm-threads 需要正整數：{v}"))?,
+                );
+            }
+            "--gpu-layers" => {
+                let v = value()?;
+                a.gpu_layers = Some(
+                    v.parse()
+                        .map_err(|_| format!("--gpu-layers 需要非負整數：{v}"))?,
                 );
             }
             "--no-llm" => a.no_llm = true,
@@ -217,8 +226,22 @@ fn load_model(args: &Args) -> Box<dyn LanguageModel> {
                 if let Some(n) = args.llm_threads {
                     cfg.n_threads = n;
                 }
-                match LlamaModel::load(&cfg) {
-                    Ok(m) => return Box::new(m),
+                if let Some(n) = args.gpu_layers {
+                    cfg.n_gpu_layers = n;
+                }
+                let loaded = LlamaModel::load(&cfg).or_else(|e| {
+                    if cfg.n_gpu_layers == 0 {
+                        return Err(e);
+                    }
+                    log!("用顯卡載入模型失敗，改用 CPU：{e}");
+                    cfg.n_gpu_layers = 0;
+                    LlamaModel::load(&cfg)
+                });
+                match loaded {
+                    Ok(m) => {
+                        log!("語言模型：{}（{}）", p.display(), m.device());
+                        return Box::new(m);
+                    }
                     Err(e) => log!("載入模型 {} 失敗，停用語言模型：{e}", p.display()),
                 }
             }
@@ -226,8 +249,8 @@ fn load_model(args: &Args) -> Box<dyn LanguageModel> {
         }
     }
     #[cfg(not(feature = "llama"))]
-    if args.model.is_some() || args.llm_threads.is_some() {
-        log!("此版本未啟用 llama 功能，忽略 --model / --llm-threads");
+    if args.model.is_some() || args.llm_threads.is_some() || args.gpu_layers.is_some() {
+        log!("此版本未啟用 llama 功能，忽略 --model / --llm-threads / --gpu-layers");
     }
     Box::new(NullModel)
 }
@@ -735,6 +758,8 @@ mod tests {
             "m.gguf",
             "--llm-threads",
             "4",
+            "--gpu-layers",
+            "0",
             "--no-history",
         ])
         .unwrap()
@@ -742,6 +767,7 @@ mod tests {
         assert_eq!(a.lexicon, Some("a.tsv".into()));
         assert_eq!(a.model, Some("m.gguf".into()));
         assert_eq!(a.llm_threads, Some(4));
+        assert_eq!(a.gpu_layers, Some(0));
         assert!(a.no_history && !a.no_llm);
         assert_eq!(args(&["--help"]), Ok(None));
     }
@@ -751,6 +777,7 @@ mod tests {
         assert!(args(&["--endpoint"]).unwrap_err().contains("需要參數"));
         assert!(args(&["--llm-threads", "0"]).is_err());
         assert!(args(&["--llm-threads", "x"]).is_err());
+        assert!(args(&["--gpu-layers", "-1"]).is_err());
         assert!(args(&["--bogus"]).unwrap_err().contains("未知參數"));
         assert!(args(&["--key-store", "file"]).is_err());
     }
@@ -779,6 +806,7 @@ mod tests {
             generation: 0,
             context: String::new(),
             candidates: vec![],
+            costs: vec![],
             want_prediction: false,
         };
         assert!(to_event(Effect::Llm(job)).is_none());

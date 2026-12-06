@@ -6,7 +6,11 @@ use std::process::ExitCode;
 
 use ime_core::decoder::{Decoder, SegKind, Segment};
 use ime_core::segment::{Span, segment};
-use ime_core::{Dachen, EngineConfig, EnglishLexicon, MemLexicon, english, raw_from_str};
+use ime_core::{
+    Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon, english, raw_from_str,
+};
+use ime_protocol::{CtxId, KeyEvent, ShellMsg};
+use std::sync::Arc;
 
 const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/en/words.sample.txt");
@@ -15,11 +19,14 @@ const USAGE: &str = "\
 用法：
   ime-cli decode [按鍵...]       顯示分段與轉換結果；沒有按鍵參數時從 stdin 逐行讀取
   ime-cli nbest <k> [按鍵...]    列出前 k 名整句候選；沒有按鍵參數時從 stdin 逐行讀取
-  ime-cli eval <cases.tsv>       跑評估集（按鍵<TAB>期望文字），有失敗案例時結束碼為 1
+  ime-cli eval [--llm] <cases.tsv>
+                                 跑評估集（按鍵<TAB>期望文字[<TAB>前文]），有失敗案例時結束碼為 1；
+                                 --llm 透過完整輸入引擎與語言模型轉換（需 llama 功能）
 
 環境變數：
-  IME_LEXICON   中文詞庫路徑，未設定時使用內建範例
-  IME_ENGLISH   英文字表路徑，未設定時使用內建範例";
+  IME_LEXICON      中文詞庫路徑，未設定時使用內建範例
+  IME_ENGLISH      英文字表路徑，未設定時使用內建範例
+  IME_LLAMA_MODEL  --llm 使用的 GGUF 模型";
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
@@ -34,8 +41,8 @@ fn load(var: &str, fallback: &'static str) -> CliResult<Cow<'static, str>> {
 }
 
 struct Ime {
-    lex: MemLexicon,
-    en: EnglishLexicon,
+    lex: Arc<MemLexicon>,
+    en: Arc<EnglishLexicon>,
     cfg: EngineConfig,
 }
 
@@ -46,8 +53,8 @@ impl Ime {
         let en = EnglishLexicon::from_list(&load("IME_ENGLISH", SAMPLE_EN)?)
             .map_err(|e| format!("英文字表格式錯誤：{e}"))?;
         Ok(Ime {
-            lex,
-            en,
+            lex: Arc::new(lex),
+            en: Arc::new(en),
             cfg: EngineConfig::default(),
         })
     }
@@ -56,7 +63,7 @@ impl Ime {
         segment(
             &raw_from_str(keys),
             &Dachen,
-            &self.lex,
+            &*self.lex,
             &self.en,
             &self.cfg.costs,
         )
@@ -67,12 +74,94 @@ impl Ime {
     }
 
     fn convert(&self, keys: &str) -> Vec<Segment> {
-        self.decoder().decode(&self.spans(keys), &self.lex, &[])
+        self.decoder().decode(&self.spans(keys), &*self.lex, &[])
     }
 
-    fn nbest(&self, keys: &str, k: usize) -> Vec<Vec<Segment>> {
-        self.decoder().nbest(&self.spans(keys), &self.lex, &[], k)
+    fn nbest(&self, keys: &str, k: usize) -> Vec<(f32, Vec<Segment>)> {
+        self.decoder()
+            .nbest_scored(&self.spans(keys), &*self.lex, &[], k)
     }
+}
+
+struct Typist {
+    engine: Engine,
+    #[cfg(feature = "llama")]
+    predictor: Option<ime_predictor::Predictor>,
+    ctx: CtxId,
+}
+
+impl Typist {
+    fn new(ime: &Ime, llm: bool) -> CliResult<Self> {
+        let cfg = EngineConfig {
+            enable_llm: llm,
+            ..ime.cfg.clone()
+        };
+        let engine = Engine::new(
+            Box::new(Dachen),
+            Arc::clone(&ime.lex) as _,
+            Arc::clone(&ime.en),
+            cfg,
+        );
+        Ok(Typist {
+            engine,
+            #[cfg(feature = "llama")]
+            predictor: if llm { Some(load_predictor()?) } else { None },
+            ctx: 0,
+        })
+    }
+
+    fn convert(&mut self, keys: &str, context: &str) -> String {
+        self.ctx += 1;
+        let ctx = self.ctx;
+        self.engine.handle(ShellMsg::FocusIn {
+            ctx,
+            program: "ime-cli".into(),
+            caps: 0,
+        });
+        if !context.is_empty() {
+            self.engine.handle(ShellMsg::Surrounding {
+                ctx,
+                text: context.into(),
+                cursor: u32::try_from(context.len()).unwrap_or(u32::MAX),
+            });
+        }
+        for c in keys.chars() {
+            self.engine.handle(ShellMsg::Key {
+                ctx,
+                key: KeyEvent::char(c),
+            });
+        }
+        let job = self
+            .engine
+            .take_effects()
+            .into_iter()
+            .rev()
+            .find_map(|f| match f {
+                Effect::Llm(job) if job.ctx == ctx => Some(job),
+                _ => None,
+            });
+        #[cfg(feature = "llama")]
+        if let (Some(job), Some(p)) = (job, self.predictor.as_mut()) {
+            self.engine.apply_llm(p.run(&job));
+        }
+        #[cfg(not(feature = "llama"))]
+        drop(job);
+        let out = self.engine.composition(ctx);
+        self.engine.handle(ShellMsg::Destroy { ctx });
+        out
+    }
+}
+
+#[cfg(feature = "llama")]
+fn load_predictor() -> CliResult<ime_predictor::Predictor> {
+    use ime_predictor::llama::{LlamaConfig, LlamaModel};
+    use ime_predictor::{LanguageModel, Predictor, PredictorConfig};
+    let path = std::env::var_os("IME_LLAMA_MODEL").ok_or("--llm 需要設定 IME_LLAMA_MODEL")?;
+    let mut model =
+        LlamaModel::load(&LlamaConfig::new(path)).map_err(|e| format!("載入語言模型失敗：{e}"))?;
+    eprintln!("語言模型裝置：{}", model.device());
+    model.warm_up();
+    Ok(Predictor::new(Box::new(model), PredictorConfig::default()))
 }
 
 fn text(segs: &[Segment]) -> String {
@@ -124,16 +213,26 @@ fn nbest(ime: &Ime, k: usize, args: &[String]) -> CliResult<ExitCode> {
     for keys in inputs(args) {
         let keys = keys?;
         writeln!(out, "{keys:?}")?;
-        for (i, sent) in ime.nbest(&keys, k).iter().enumerate() {
+        for (i, (cost, sent)) in ime.nbest(&keys, k).iter().enumerate() {
             let words: Vec<&str> = sent.iter().map(|s| s.text.as_str()).collect();
-            writeln!(out, "  {}. {}  [{}]", i + 1, text(sent), words.join(" | "))?;
+            writeln!(
+                out,
+                "  {}. {}  [{}]  {cost:.2}",
+                i + 1,
+                text(sent),
+                words.join(" | ")
+            )?;
         }
     }
     out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn eval(ime: &Ime, path: &str) -> CliResult<ExitCode> {
+fn eval(ime: &Ime, path: &str, llm: bool) -> CliResult<ExitCode> {
+    if llm && !cfg!(feature = "llama") {
+        return Err("--llm 需要以 llama 功能編譯：cargo run -p ime-cli --features llama".into());
+    }
+    let mut typist = Typist::new(ime, llm)?;
     let src = std::fs::read_to_string(path).map_err(|e| format!("讀取評估集 {path} 失敗：{e}"))?;
     let mut out = BufWriter::new(io::stdout().lock());
     let (mut total, mut ok) = (0usize, 0usize);
@@ -144,17 +243,19 @@ fn eval(ime: &Ime, path: &str) -> CliResult<ExitCode> {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let Some((keys, want)) = line.split_once('\t') else {
+        let mut fields = line.split('\t');
+        let (Some(keys), Some(want)) = (fields.next(), fields.next()) else {
             return Err(format!("{path}:{line_no}：缺少 <TAB> 分隔的期望文字").into());
         };
+        let context = fields.next().unwrap_or("");
         total += 1;
-        let got = text(&ime.convert(keys));
+        let got = typist.convert(keys, context);
         if got == want {
             ok += 1;
         } else {
             writeln!(
                 out,
-                "✗ {path}:{line_no} {keys:?}\n    期望 {want}\n    得到 {got}"
+                "✗ {path}:{line_no} {keys:?}\n    期望 {context}[{want}]\n    得到 {context}[{got}]"
             )?;
         }
     }
@@ -188,12 +289,11 @@ fn run() -> CliResult<ExitCode> {
                 .ok_or("nbest 需要正整數 k，例如：ime-cli nbest 5 su3cl3")?;
             nbest(&Ime::load()?, k, &rest[1..])
         }
-        "eval" => {
-            let [path] = rest else {
-                return Err("用法：ime-cli eval <cases.tsv>".into());
-            };
-            eval(&Ime::load()?, path)
-        }
+        "eval" => match rest {
+            [path] => eval(&Ime::load()?, path, false),
+            [flag, path] if flag == "--llm" => eval(&Ime::load()?, path, true),
+            _ => Err("用法：ime-cli eval [--llm] <cases.tsv>".into()),
+        },
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)

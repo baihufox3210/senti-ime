@@ -1048,6 +1048,7 @@ impl Engine {
         max: usize,
     ) -> LlmJob {
         let mut candidates = vec![s.text()];
+        let mut costs = vec![None];
         let mut job_alts = vec![None];
         if max > 1 {
             let pending: Vec<(&Range<usize>, &str)> = s
@@ -1056,7 +1057,10 @@ impl Engine {
                 .filter(|g| g.pending)
                 .map(|g| (&g.raw, g.text.as_str()))
                 .collect();
-            for sent in s.decoder.nbest(&s.spans, lex, &s.locks(false), max * 2) {
+            for (cost, sent) in s
+                .decoder
+                .nbest_scored(&s.spans, lex, &s.locks(false), max * 2)
+            {
                 if candidates.len() >= max {
                     break;
                 }
@@ -1068,10 +1072,12 @@ impl Engine {
                     continue;
                 }
                 let text: String = sent.iter().map(|g| s.seg_text(g)).collect();
-                if candidates.contains(&text) {
+                if let Some(i) = candidates.iter().position(|c| *c == text) {
+                    costs[i] = costs[i].or(Some(cost));
                     continue;
                 }
                 candidates.push(text);
+                costs.push(Some(cost));
                 job_alts.push(Some(
                     sent.iter()
                         .filter(|g| g.kind == SegKind::Zh && !g.pending && !g.locked)
@@ -1100,6 +1106,7 @@ impl Engine {
                         continue;
                     }
                     candidates.push(text);
+                    costs.push(None);
                     job_alts.push(Some(vec![(g.raw.clone(), alt)]));
                     added += 1;
                 }
@@ -1112,6 +1119,7 @@ impl Engine {
             generation: s.generation,
             context: s.context.text().to_string(),
             candidates,
+            costs,
             want_prediction: s.at_end() && !s.segments.last().is_some_and(|g| g.pending),
         }
     }
@@ -1825,6 +1833,16 @@ mod tests {
             last_job(&mut e).candidates,
             ["你好", "妳好", "你郝", "妳郝"]
         );
+    }
+
+    #[test]
+    fn llm_jobs_carry_rising_decoder_costs() {
+        let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
+        type_str(&mut e, "su3cl3");
+        let job = last_job(&mut e);
+        let costs: Vec<f32> = job.costs.iter().map(|c| c.unwrap()).collect();
+        assert_eq!(costs.len(), job.candidates.len());
+        assert!(costs.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]

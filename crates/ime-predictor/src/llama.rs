@@ -6,6 +6,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel as Model;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::{LlamaBackendDeviceType, list_llama_ggml_backend_devices};
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ pub type LoadError = Box<dyn std::error::Error + Send + Sync>;
 
 const MIN_CTX: u32 = 64;
 const TOKENS_PER_CHAR: usize = 4;
+const UBATCH: u32 = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlamaConfig {
@@ -30,7 +32,11 @@ impl LlamaConfig {
             model_path: model_path.into(),
             n_ctx: 512,
             n_threads: 2,
-            n_gpu_layers: 0,
+            n_gpu_layers: if cfg!(feature = "vulkan") {
+                u32::MAX
+            } else {
+                0
+            },
         }
     }
 }
@@ -47,6 +53,18 @@ fn backend() -> Result<&'static LlamaBackend, LoadError> {
         })
         .as_ref()
         .map_err(|e| e.clone().into())
+}
+
+fn gpu_name() -> Option<String> {
+    list_llama_ggml_backend_devices()
+        .into_iter()
+        .find(|d| {
+            matches!(
+                d.device_type,
+                LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
+            )
+        })
+        .map(|d| d.description)
 }
 
 fn log_prob(logits: &[f32], token: LlamaToken) -> Option<f32> {
@@ -87,6 +105,7 @@ pub struct LlamaModel {
     cached: Vec<LlamaToken>,
     last_logits: Vec<f32>,
     n_ctx: usize,
+    device: String,
 }
 
 impl LlamaModel {
@@ -95,7 +114,11 @@ impl LlamaModel {
             return Err(format!("找不到模型檔：{}", cfg.model_path.display()).into());
         }
         let backend = backend()?;
-        let params = LlamaModelParams::default().with_n_gpu_layers(cfg.n_gpu_layers);
+        let gpu = gpu_name().filter(|_| cfg.n_gpu_layers > 0);
+        let layers = if gpu.is_some() { cfg.n_gpu_layers } else { 0 };
+        let params = LlamaModelParams::default()
+            .with_n_gpu_layers(layers)
+            .with_use_mmap(gpu.is_none());
         let model = Box::new(Model::load_from_file(backend, &cfg.model_path, &params)?);
 
         let n_ctx = cfg.n_ctx.max(MIN_CTX);
@@ -103,6 +126,7 @@ impl LlamaModel {
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(n_ctx))
             .with_n_batch(n_ctx)
+            .with_n_ubatch(UBATCH.min(n_ctx))
             .with_n_seq_max(1 + MAX_BRANCHES as u32)
             .with_n_threads(threads)
             .with_n_threads_batch(threads);
@@ -117,7 +141,12 @@ impl LlamaModel {
             cached: Vec::new(),
             last_logits: Vec::new(),
             n_ctx: n_ctx as usize,
+            device: gpu.unwrap_or_else(|| "CPU".into()),
         })
+    }
+
+    pub fn device(&self) -> &str {
+        &self.device
     }
 
     fn prefix_tokens(&self, text: &str) -> Option<Vec<LlamaToken>> {
@@ -284,7 +313,19 @@ impl LanguageModel for LlamaModel {
         Some(scores)
     }
 
-    fn predict(&mut self, text: &str, max_chars: usize, min_prob: f32) -> Option<String> {
+    fn warm_up(&mut self) {
+        let cands = ["你好".to_string(), "妳好".to_string()];
+        self.score("今天", &cands);
+        self.predict("今天天氣", 2, 0.0, &|| false);
+    }
+
+    fn predict(
+        &mut self,
+        text: &str,
+        max_chars: usize,
+        min_prob: f32,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<String> {
         if max_chars == 0 {
             return None;
         }
@@ -313,6 +354,9 @@ impl LanguageModel for LlamaModel {
         let mut bytes = Vec::new();
         let mut out = String::new();
         for pos in (tokens.len()..).take(max_chars * TOKENS_PER_CHAR) {
+            if stop() {
+                return None;
+            }
             let Some(tok) = argmax(&logits) else {
                 break;
             };
@@ -439,7 +483,7 @@ mod tests {
         let mut m = real_model();
         m.score("完全不同的前文", &cands).unwrap();
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
-        m.predict(&format!("{ctx}今天天氣很好"), 6, 0.0);
+        m.predict(&format!("{ctx}今天天氣很好"), 6, 0.0, &|| false);
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
         m.score(&format!("{ctx}今天"), &cands).unwrap();
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
@@ -449,7 +493,7 @@ mod tests {
     #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
     fn real_model_predicts_short_continuations() {
         let mut m = real_model();
-        let g = m.predict("今天天氣很好，我們一起去", 6, 0.0);
+        let g = m.predict("今天天氣很好，我們一起去", 6, 0.0, &|| false);
         assert!(g.as_ref().is_some_and(|g| g.chars().count() <= 6), "{g:?}");
         println!("ghost = {g:?}");
     }
@@ -458,10 +502,10 @@ mod tests {
     #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
     fn real_model_drops_low_confidence_predictions() {
         let mut m = real_model();
-        let loose = m.predict("這個", 8, 0.0);
+        let loose = m.predict("這個", 8, 0.0, &|| false);
         assert!(loose.is_some());
-        assert_eq!(m.predict("這個", 8, 0.3), None);
-        let strict = m.predict("新年快", 8, 0.3);
+        assert_eq!(m.predict("這個", 8, 0.3, &|| false), None);
+        let strict = m.predict("新年快", 8, 0.3, &|| false);
         assert!(strict.is_some(), "{strict:?}");
     }
 
@@ -500,6 +544,7 @@ mod tests {
                 generation: 1,
                 context: String::new(),
                 candidates: strings(cands),
+                costs: vec![],
                 want_prediction: false,
             };
             assert_eq!(p.run(&job).best, *want, "{cands:?}");
@@ -525,7 +570,7 @@ mod tests {
         m.score(ctx, &cands).unwrap();
         let warm = t.elapsed();
         let t = Instant::now();
-        let g = m.predict(&format!("{ctx}請大家準時參加"), 8, 0.0);
+        let g = m.predict(&format!("{ctx}請大家準時參加"), 8, 0.0, &|| false);
         let pred = t.elapsed();
         println!("score 冷 {cold:?}，熱 {warm:?}；predict {pred:?} → {g:?}");
     }

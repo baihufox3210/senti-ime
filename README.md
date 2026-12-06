@@ -16,7 +16,7 @@ A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the D
 - **Mixed typing**: typing `hello su3cl3` gives "hello 你好". The engine decides which keys are English words and which are Zhuyin.
 - **Whole-sentence conversion**: picks the most fluent sentence from word frequencies and context, and remembers the characters you choose.
 - **Context-aware candidates** (no language model needed): the candidate list is ordered by the words around the one you are fixing, including text already in the document, and by what you chose recently. Homophones with the same dictionary frequency (在/再) are told apart by how many dictionary words use each character. Recent choices count more than old ones (the weight halves every 60 days).
-- **Language model assistance** (optional): runs a GGUF model locally through llama.cpp to refine character choices, and shows a gray ghost-text hint after the cursor for what you may type next. A hint appears only when the model is confident enough.
+- **Language model assistance** (optional): runs a GGUF model locally through llama.cpp (on the GPU through Vulkan when available, otherwise on the CPU) to refine character choices, and shows a gray ghost-text hint after the cursor for what you may type next. A hint appears only when the model is confident enough.
 - **English candidates**: ships with a frequency-ranked word list of about 47,000 words. Press `↓` on an English word to list spelling fixes (teh → the), inflections (go → went) and completions (hel → hello).
 - **Context-aware English**: finished English words are passed to the language model, which fixes inflections and commonly confused words from context, for example "I go to school yesterday" → went and "their is a cat" → there. Press Backspace to undo. Sentence starts and `i` are capitalized automatically.
 - **Full-width punctuation**: like Microsoft Zhuyin, use `Ctrl` plus a punctuation key (`Ctrl` `Shift` for symbols that need Shift). Plain punctuation keys stay half-width.
@@ -36,14 +36,14 @@ systemctl --user enable --now senti-ime-daemon
 
 Then add the "Senti 注音" input method in the fcitx5 configuration.
 
-The package contains the daemon (with llama.cpp), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model Qwen3.5-0.8B Q8_0 (about 800 MB). Every download is pinned to a fixed version and verified by SHA-256.
+The package contains the daemon (with llama.cpp and Vulkan GPU support), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model Qwen3.5-0.8B Q8_0 (about 800 MB). Every download is pinned to a fixed version and verified by SHA-256.
 
 ### Manual installation
 
-Requires Rust (stable), CMake, clang, the fcitx5 development files, Qt 6.5 or newer (Qt Quick Controls, only for the personal dictionary manager) and Python 3.
+Requires Rust (stable), CMake, clang, the Vulkan headers and `glslc` (shaderc; for GPU support), the fcitx5 development files, Qt 6.5 or newer (Qt Quick Controls, only for the personal dictionary manager) and Python 3.
 
 ```sh
-cargo build --release --locked -p ime-daemon --features llama
+cargo build --release --locked -p ime-daemon --features vulkan
 sudo install -Dm755 target/release/senti-ime-daemon /usr/bin/senti-ime-daemon
 
 cmake -S shells/fcitx5 -B build/fcitx5 -DCMAKE_INSTALL_PREFIX=/usr
@@ -115,6 +115,7 @@ Daemon options (`senti-ime-daemon --help`):
 | `--english FILE` | English word list |
 | `--model FILE` | GGUF language model (or the environment variable `IME_LLAMA_MODEL`) |
 | `--llm-threads N` | Threads used by the language model |
+| `--gpu-layers N` | Model layers placed on the GPU (Vulkan builds; all by default, `0` for CPU only). Without a usable GPU the model runs on the CPU |
 | `--no-llm` | Disable the language model |
 | `--no-history` | Disable input history |
 
@@ -168,11 +169,19 @@ IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv IME_ENGLISH=~/.local/share/sent
   cargo run --release -p ime-cli -- eval eval/homophones.tsv
 ```
 
+The eval files are `keys<TAB>expected text[<TAB>text before the cursor]`. `eval/cases.tsv` and `eval/homophones.tsv` only hold cases that pass and guard against regressions; `eval/hard.tsv` lists everyday sentences the decoder alone still gets wrong, to track progress. Add `--llm` to run the cases through the full input engine with the language model:
+
+```sh
+IME_LEXICON=/usr/share/senti-ime/lexicon.tsv IME_ENGLISH=/usr/share/senti-ime/english.txt \
+IME_LLAMA_MODEL=/usr/share/senti-ime/models/model.gguf \
+  cargo run --release -p ime-cli --features vulkan -- eval --llm eval/hard.tsv
+```
+
 | Crate | Content |
 |---|---|
 | `ime-protocol` | Wire protocol between the daemon and the input method shells |
 | `ime-core` | Zhuyin parsing, mixed-language segmentation, sentence decoding, input engine |
-| `ime-predictor` | Language model scoring and ghost-text prediction (the `llama` feature enables llama.cpp) |
+| `ime-predictor` | Language model scoring and ghost-text prediction (the `llama` feature enables llama.cpp, `vulkan` adds GPU support) |
 | `ime-history` | Encrypted input history and personal word frequencies |
 | `ime-platform` | Paths, IPC, key storage |
 | `ime-daemon` | Background service |

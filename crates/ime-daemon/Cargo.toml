@@ -17,3 +17,4 @@ ime-platform.workspace = true
 
 [features]
 llama = ["ime-predictor/llama"]
+vulkan = ["llama", "ime-predictor/vulkan"]

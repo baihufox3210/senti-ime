@@ -1,0 +1,19 @@
+# 已知失敗評估集：只用解碼器（不含語言模型）時目前會選錯的日常聊天句，用來追蹤改善，不用來擋退步
+# 格式：按鍵<TAB>期望文字[<TAB>前文]；按鍵由詞庫的常用讀音產生（大千鍵盤，完整詞庫）
+# 只用解碼器：ime-cli eval eval/hard.tsv
+# 含語言模型：IME_LLAMA_MODEL=... cargo run --release -p ime-cli --features llama -- eval --llm eval/hard.tsv
+# 修好的案例請移到 eval/homophones.tsv 或 eval/cases.tsv
+qu04su32k7	騙你的
+w8 u 56y94qu04su3	他一直在騙你
+su31j6ul4qu04ji3	你不要騙我
+ji3ao6u.3qu04su3	我沒有騙你
+w8 g4ji3ao4ao4	她是我妹妹	我介紹一下，
+5k4qu0 jp65; vu,32k7cp3cl3	這篇文章寫得很好
+au/6wu0 ru04	明天見
+su3t eji4z04xk7a87	你吃過飯了嗎
+ji3fu/3su3ck d8 zo 	我請你喝咖啡
+5k4ru8 2u04cp3cl3t 	這家店很好吃
+ji3cjo4y94vu;3vu;3	我會再想想
+su3y94gji u h4	你再說一次
+w8 1j6ru04xk7	它不見了
+w8 cp3dk394	牠很可愛
