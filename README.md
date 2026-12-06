@@ -132,10 +132,6 @@ typo_fixing = on      # adjacent-key slips and one extra or missing key
 
 Lines starting with `#` are comments. A line the daemon cannot understand is ignored and reported in a notification.
 
-### fcitx5 settings
-
-In the fcitx5 configuration tool, the "Senti 注音" entry has a "Show key hints under the candidate list" switch (on by default).
-
 ### Notifications
 
 The daemon sends a desktop notification (through fcitx5) when something needs your attention: only the sample lexicon is installed, the input history is disabled because the key could not be obtained, or the settings file has a problem. The first time the daemon runs it also shows a short list of the main keys. Nothing is shown in password fields or terminals.

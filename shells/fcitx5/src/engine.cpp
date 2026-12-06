@@ -1,6 +1,5 @@
 #include "engine.h"
 
-#include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx/addonfactory.h>
@@ -16,8 +15,6 @@
 
 namespace {
 
-constexpr char kConfigPath[] = "conf/senti-ime.conf";
-constexpr char kCandidateHint[] = "1-9 或空白選字　←→ 換頁　Esc 取消";
 constexpr int kPageSize = 9;
 constexpr int kMinCandidateColumns = 6;
 
@@ -127,7 +124,6 @@ private:
 
 SentiImeEngine::SentiImeEngine(fcitx::Instance *instance)
     : instance_(instance), client_(ime_client_new(nullptr)) {
-    reloadConfig();
     watchers_.emplace_back(instance_->watchEvent(
         fcitx::EventType::InputContextDestroyed, fcitx::EventWatcherPhase::Default,
         [this](fcitx::Event &e) {
@@ -150,13 +146,6 @@ SentiImeEngine::~SentiImeEngine() {
     watchers_.clear();
     ioEvent_.reset();
     ime_client_free(client_);
-}
-
-void SentiImeEngine::reloadConfig() { fcitx::readAsIni(config_, kConfigPath); }
-
-void SentiImeEngine::setConfig(const fcitx::RawConfig &raw) {
-    config_.load(raw, true);
-    fcitx::safeSaveAsIni(config_, kConfigPath);
 }
 
 void SentiImeEngine::notify(const std::string &text) {
@@ -329,7 +318,6 @@ void SentiImeEngine::onAction(void *user, const ImeAction *a) {
             list->setGlobalCursorIndex(sel - base);
             ic->inputPanel().setAuxUp(
                 fcitx::Text("第 " + std::to_string(sel / kPageSize + 1) + "/" + std::to_string(pages) + " 頁"));
-            ic->inputPanel().setAuxDown(*self->config_.showHints ? fcitx::Text(kCandidateHint) : fcitx::Text());
             ic->inputPanel().setCandidateList(std::move(list));
         }
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
