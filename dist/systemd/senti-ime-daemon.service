@@ -14,6 +14,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%h/.local/share/senti-ime %h/.config/senti-ime %t
+ReadWritePaths=-%C/nvidia -%C/mesa_shader_cache -%C/mesa_shader_cache_db
 MemoryDenyWriteExecute=yes
 LockPersonality=yes
 RestrictSUIDSGID=yes
