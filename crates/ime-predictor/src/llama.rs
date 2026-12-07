@@ -17,7 +17,7 @@ pub type LoadError = Box<dyn std::error::Error + Send + Sync>;
 
 const MIN_CTX: u32 = 64;
 const TOKENS_PER_CHAR: usize = 4;
-const UBATCH: u32 = 128;
+const UBATCH: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlamaConfig {
@@ -111,8 +111,9 @@ fn split_by_token(items: &[usize], key: impl Fn(usize) -> Option<LlamaToken>) ->
 
 const MAIN: i32 = 0;
 const SCRATCH: i32 = 1;
-const MAX_BRANCHES: usize = 8;
+const MAX_BRANCHES: usize = 7;
 const MAX_OUTPUTS: usize = 64;
+const SMALL_BATCH: usize = 8;
 
 pub struct LlamaModel {
     ctx: ManuallyDrop<LlamaContext<'static>>,
@@ -120,6 +121,7 @@ pub struct LlamaModel {
     cached: Vec<LlamaToken>,
     last_logits: Vec<f32>,
     n_ctx: usize,
+    on_gpu: bool,
     device: String,
 }
 
@@ -143,6 +145,7 @@ impl LlamaModel {
             .with_n_batch(n_ctx)
             .with_n_ubatch(UBATCH.min(n_ctx))
             .with_n_seq_max(1 + MAX_BRANCHES as u32)
+            .with_kv_unified(true)
             .with_n_threads(threads)
             .with_n_threads_batch(threads);
         let ctx = model.new_context(backend, ctx_params)?;
@@ -156,6 +159,7 @@ impl LlamaModel {
             cached: Vec::new(),
             last_logits: Vec::new(),
             n_ctx: n_ctx as usize,
+            on_gpu: gpu.is_some(),
             device: gpu.unwrap_or_else(|| "CPU".into()),
         })
     }
@@ -332,6 +336,40 @@ impl LlamaModel {
         Some(())
     }
 
+    fn score_flat(
+        &mut self,
+        start: usize,
+        items: &[usize],
+        tails: &[Vec<LlamaToken>],
+        scores: &mut [f32],
+    ) -> Option<()> {
+        let path = |i: usize| &tails[i][..tails[i].len() - 1];
+        let total: usize = items.iter().map(|&i| path(i).len()).sum();
+        let mut batch = LlamaBatch::new(total, 1);
+        let mut offsets = Vec::with_capacity(items.len());
+        for (b, &i) in items.iter().enumerate() {
+            let seq = SCRATCH + b as i32;
+            self.clear_seq(seq);
+            self.ctx.copy_kv_cache_seq(MAIN, seq, None, None).ok()?;
+            offsets.push(batch.n_tokens());
+            for (k, &tok) in path(i).iter().enumerate() {
+                let pos = i32::try_from(start + k).ok()?;
+                batch.add(tok, pos, &[seq], true).ok()?;
+            }
+        }
+        if self.ctx.decode(&mut batch).is_err() {
+            self.reset();
+            return None;
+        }
+        for (&i, &offset) in items.iter().zip(&offsets) {
+            for k in 0..path(i).len() {
+                let logits = self.ctx.get_logits_ith(offset + i32::try_from(k).ok()?);
+                scores[i] += log_prob_with(logits, log_sum_exp(logits), tails[i][k + 1])?;
+            }
+        }
+        Some(())
+    }
+
     fn branch(&mut self) -> Option<()> {
         self.clear_seq(SCRATCH);
         self.ctx.copy_kv_cache_seq(MAIN, SCRATCH, None, None).ok()
@@ -359,22 +397,38 @@ impl LanguageModel for LlamaModel {
         let pending: Vec<usize> = (0..tails.len()).filter(|&i| tails[i].len() > 1).collect();
         let budget = self.n_ctx.saturating_sub(start);
         let mut rest = pending.as_slice();
-        while !rest.is_empty() {
+        let fitting = |rest: &[usize], limit: usize| {
             let mut used = 0;
-            let take = rest
-                .iter()
+            rest.iter()
                 .take(MAX_BRANCHES)
                 .take_while(|&&i| {
                     used += tails[i].len() - 1;
-                    used <= budget
+                    used <= limit
                 })
-                .count();
+                .count()
+        };
+        while !rest.is_empty() {
+            let flat_take = if self.on_gpu {
+                fitting(rest, budget.min(MAX_OUTPUTS))
+            } else {
+                0
+            };
+            let flat = flat_take > 0;
+            let take = if flat {
+                flat_take
+            } else {
+                fitting(rest, budget)
+            };
             if take == 0 {
                 return None;
             }
             let (group, tail_rest) = rest.split_at(take);
             rest = tail_rest;
-            let ok = self.score_tree(start, group, &tails, &mut scores);
+            let ok = if flat {
+                self.score_flat(start, group, &tails, &mut scores)
+            } else {
+                self.score_tree(start, group, &tails, &mut scores)
+            };
             for b in 0..MAX_BRANCHES {
                 self.clear_seq(SCRATCH + b as i32);
             }
@@ -384,9 +438,37 @@ impl LanguageModel for LlamaModel {
     }
 
     fn warm_up(&mut self) {
-        let cands = ["你好".to_string(), "妳好".to_string()];
-        self.score("今天", &cands);
-        self.predict("今天天氣", 2, 0.0, &|| false);
+        if !self.on_gpu {
+            let cands = ["你好".to_string(), "妳好".to_string()];
+            self.score("今天", &cands);
+            self.predict("今天天氣", 2, 0.0, &|| false);
+            return;
+        }
+        let cands: Vec<String> = [
+            "今天天氣很好",
+            "今天天汽很好",
+            "金天天氣很好",
+            "今天天氣",
+            "今天天氣恨好",
+            "今天添氣很好",
+            "今天天器很好",
+        ]
+        .map(String::from)
+        .into();
+        for n in [1, 4, 12] {
+            let context = "我們明天下午要開會討論新產品的設計，".repeat(n);
+            self.score(&context, &cands);
+            self.predict(&format!("{context}{}", cands[0]), 8, 0.0, &|| false);
+        }
+        if let Some(tokens) = self.prefix_tokens(&cands.concat()) {
+            for n in 1..=SMALL_BATCH.min(tokens.len()) {
+                for all in [false, true] {
+                    self.clear_seq(SCRATCH);
+                    self.decode(SCRATCH, 0, &tokens[..n], |i| all || i + 1 == n);
+                }
+            }
+        }
+        self.reset();
     }
 
     fn predict(
@@ -401,25 +483,29 @@ impl LanguageModel for LlamaModel {
         }
         let tokens = self.prefix_tokens(text)?;
         let common = common_prefix(&self.cached, &tokens);
-        let mut logits =
-            if common > 0 && common == self.cached.len() && !self.last_logits.is_empty() {
-                self.branch()?;
-                match &tokens[common..] {
-                    [] => self.last_logits.clone(),
-                    rest => {
-                        let last = rest.len() - 1;
-                        self.decode(SCRATCH, common, rest, |i| i == last)?;
-                        self.ctx.get_logits_ith(i32::try_from(last).ok()?).to_vec()
-                    }
+        let mut best = if common > 0 && common == self.cached.len() && !self.last_logits.is_empty()
+        {
+            self.branch()?;
+            match &tokens[common..] {
+                [] => top(&self.last_logits),
+                rest => {
+                    let last = rest.len() - 1;
+                    self.decode(SCRATCH, common, rest, |i| i == last)?;
+                    top(self.ctx.get_logits_ith(i32::try_from(last).ok()?))
                 }
-            } else {
-                self.clear_seq(SCRATCH);
-                let last = tokens.len() - 1;
-                self.decode(SCRATCH, 0, &tokens, |i| i == last)?;
-                self.ctx.get_logits_ith(i32::try_from(last).ok()?).to_vec()
-            };
+            }
+        } else {
+            self.clear_seq(SCRATCH);
+            let last = tokens.len() - 1;
+            self.decode(SCRATCH, 0, &tokens, |i| i == last)?;
+            top(self.ctx.get_logits_ith(i32::try_from(last).ok()?))
+        };
 
-        let floor = min_prob.ln();
+        let floor = if min_prob > 0.0 {
+            min_prob.min(1.0).ln()
+        } else {
+            f32::NEG_INFINITY
+        };
         let mut confidence = 0.0f32;
         let mut bytes = Vec::new();
         let mut out = String::new();
@@ -427,7 +513,7 @@ impl LanguageModel for LlamaModel {
             if stop() {
                 return None;
             }
-            let Some((tok, lp)) = top(&logits) else {
+            let Some((tok, lp)) = best else {
                 break;
             };
             let vocab = self.model.vocab();
@@ -457,7 +543,7 @@ impl LanguageModel for LlamaModel {
             if self.decode(SCRATCH, pos, &[tok], |_| true).is_none() {
                 break;
             }
-            logits = self.ctx.get_logits_ith(0).to_vec();
+            best = top(self.ctx.get_logits_ith(0));
         }
         self.clear_seq(SCRATCH);
         (!out.trim().is_empty()).then_some(out)
@@ -465,6 +551,10 @@ impl LanguageModel for LlamaModel {
 
     fn name(&self) -> &str {
         "llama.cpp"
+    }
+
+    fn accelerated(&self) -> bool {
+        self.on_gpu
     }
 }
 
@@ -567,6 +657,20 @@ mod tests {
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
         m.score(&format!("{ctx}今天"), &cands).unwrap();
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
+    }
+
+    #[test]
+    #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
+    fn predictions_after_a_diverging_prefix_match_fresh_ones() {
+        let text = "昨天下了一整天的雨，今天天氣很好，我們一起去";
+        let want = real_model().predict(text, 6, 0.0, &|| false);
+        assert!(want.is_some());
+
+        let mut m = real_model();
+        m.score("昨天下了一整天的雨，今天天汽很差", &strings(&["a", "b"]))
+            .unwrap();
+        assert_eq!(m.predict(text, 6, 0.0, &|| false), want);
+        assert_eq!(m.predict(text, 6, 0.0, &|| false), want);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use ime_core::llm::{LlmJob, LlmResult};
 use ime_protocol::CtxId;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -23,6 +24,10 @@ pub trait LanguageModel: Send {
     fn name(&self) -> &str;
 
     fn warm_up(&mut self) {}
+
+    fn accelerated(&self) -> bool {
+        false
+    }
 }
 
 pub struct NullModel;
@@ -49,6 +54,7 @@ pub struct PredictorConfig {
     pub ghost_min_prob: f32,
     pub max_context_chars: usize,
     pub debounce: Duration,
+    pub gpu_debounce: Duration,
 }
 
 impl Default for PredictorConfig {
@@ -60,6 +66,7 @@ impl Default for PredictorConfig {
             ghost_min_prob: 0.3,
             max_context_chars: 200,
             debounce: Duration::from_millis(100),
+            gpu_debounce: Duration::from_millis(45),
         }
     }
 }
@@ -125,6 +132,14 @@ impl Predictor {
         &self.cfg
     }
 
+    pub fn debounce(&self) -> Duration {
+        if self.model.accelerated() {
+            self.cfg.gpu_debounce
+        } else {
+            self.cfg.debounce
+        }
+    }
+
     pub fn model_name(&self) -> &str {
         self.model.name()
     }
@@ -160,19 +175,19 @@ impl Predictor {
     }
 
     pub fn run_until(&mut self, job: &LlmJob, stale: &dyn Fn() -> bool) -> Option<LlmResult> {
-        let best = self.rerank(job);
-        if stale() {
-            return None;
-        }
-        let ghost = self.ghost(job, best, stale)?;
-        Some(LlmResult {
-            best,
-            ghost,
-            ..LlmResult::empty(job)
-        })
+        let merged: RefCell<Option<LlmResult>> = RefCell::new(None);
+        self.work(job, stale, &|res| {
+            let mut merged = merged.borrow_mut();
+            match merged.as_mut() {
+                Some(m) => m.ghost = res.ghost,
+                None => *merged = Some(res),
+            }
+            true
+        });
+        merged.into_inner()
     }
 
-    pub fn rerank(&mut self, job: &LlmJob) -> Option<usize> {
+    fn rerank(&mut self, job: &LlmJob) -> Option<usize> {
         let context = tail(&job.context, self.cfg.max_context_chars);
         let scoring = if context.trim().is_empty() {
             NEUTRAL_CONTEXT
@@ -182,11 +197,11 @@ impl Predictor {
         self.pick(scoring, job)
     }
 
-    pub fn wants_ghost(&self, job: &LlmJob) -> bool {
+    fn wants_ghost(&self, job: &LlmJob) -> bool {
         job.want_prediction && self.cfg.ghost_max_chars > 0
     }
 
-    pub fn ghost(
+    fn ghost(
         &mut self,
         job: &LlmJob,
         best: Option<usize>,
@@ -239,6 +254,18 @@ impl Predictor {
     }
 }
 
+pub trait ModelSource: Send {
+    fn load(&mut self) -> Option<Box<dyn LanguageModel>>;
+
+    fn unloaded(&mut self) {}
+}
+
+enum Next {
+    Job(LlmJob),
+    Idle,
+    Wanted,
+}
+
 #[derive(Default)]
 struct Queue {
     pending: HashMap<CtxId, (LlmJob, Instant)>,
@@ -260,19 +287,64 @@ pub struct PredictorWorker {
 }
 
 impl PredictorWorker {
-    pub fn spawn(mut predictor: Predictor) -> Self {
+    pub fn spawn(predictor: Predictor) -> Self {
+        Self::start(predictor, None)
+    }
+
+    pub fn spawn_unloading(
+        predictor: Predictor,
+        idle: Duration,
+        source: Box<dyn ModelSource>,
+    ) -> Self {
+        Self::start(predictor, Some((idle, source)))
+    }
+
+    fn start(
+        mut predictor: Predictor,
+        mut unload: Option<(Duration, Box<dyn ModelSource>)>,
+    ) -> Self {
         let shared = Arc::new(Shared::default());
         let (tx, results): (Sender<LlmResult>, _) = mpsc::channel();
         let worker = Arc::clone(&shared);
-        let debounce = predictor.config().debounce;
         let handle = std::thread::Builder::new()
             .name("ime-predictor".into())
             .spawn(move || {
                 predictor.model.warm_up();
-                while let Some(job) = worker.next(debounce) {
-                    let stale = || !worker.is_current(&job);
-                    let send = |res| tx.send(res).is_ok();
-                    predictor.work(&job, &stale, &send);
+                let mut debounce = predictor.debounce();
+                let mut loaded = true;
+                let idle_after = |unload: &Option<(Duration, _)>| {
+                    unload.as_ref().map(|(idle, _)| Instant::now() + *idle)
+                };
+                let mut idle_at = idle_after(&unload);
+                loop {
+                    match worker.next(debounce, idle_at.filter(|_| loaded), !loaded) {
+                        None => break,
+                        Some(Next::Idle) => {
+                            predictor.model = Box::new(NullModel);
+                            loaded = false;
+                            if let Some((_, source)) = unload.as_mut() {
+                                source.unloaded();
+                            }
+                        }
+                        Some(Next::Wanted) => {
+                            if let Some((_, source)) = unload.as_mut()
+                                && let Some(mut model) = source.load()
+                            {
+                                model.warm_up();
+                                predictor.model = model;
+                                debounce = predictor.debounce();
+                            }
+                            loaded = true;
+                            idle_at = idle_after(&unload);
+                        }
+                        Some(Next::Job(job)) => {
+                            let stale = || !worker.is_current(&job);
+                            let send = |res| tx.send(res).is_ok();
+                            predictor.work(&job, &stale, &send);
+                            worker.finish(&job);
+                            idle_at = idle_after(&unload);
+                        }
+                    }
                 }
             })
             .expect("無法建立預測執行緒");
@@ -343,6 +415,13 @@ impl Shared {
         q.latest.remove(&ctx);
     }
 
+    fn finish(&self, job: &LlmJob) {
+        let mut q = self.lock();
+        if q.latest.get(&job.ctx) == Some(&job.generation) && !q.pending.contains_key(&job.ctx) {
+            q.latest.remove(&job.ctx);
+        }
+    }
+
     fn is_current(&self, job: &LlmJob) -> bool {
         self.lock().latest.get(&job.ctx) == Some(&job.generation)
     }
@@ -351,11 +430,14 @@ impl Shared {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn next(&self, debounce: Duration) -> Option<LlmJob> {
+    fn next(&self, debounce: Duration, idle_at: Option<Instant>, eager: bool) -> Option<Next> {
         let mut q = self.lock();
         loop {
             if q.closed {
                 return None;
+            }
+            if eager && !q.pending.is_empty() {
+                return Some(Next::Wanted);
             }
             let now = Instant::now();
             let mut wait: Option<Duration> = None;
@@ -373,9 +455,16 @@ impl Shared {
             if let Some(pos) = due {
                 let ctx = q.order.remove(pos);
                 if let Some((job, _)) = q.pending.remove(&ctx) {
-                    return Some(job);
+                    return Some(Next::Job(job));
                 }
                 continue;
+            }
+            if let Some(at) = idle_at.filter(|_| q.pending.is_empty()) {
+                let left = at.saturating_duration_since(now);
+                if left.is_zero() {
+                    return Some(Next::Idle);
+                }
+                wait = Some(wait.map_or(left, |w| w.min(left)));
             }
             q = match wait {
                 Some(d) => {
@@ -400,40 +489,40 @@ impl Drop for PredictorWorker {
     }
 }
 
-pub struct FakeModel {
-    pub prefer: Vec<(String, f32)>,
-    pub ghost: Option<String>,
-}
-
-impl LanguageModel for FakeModel {
-    fn score(&mut self, _: &str, cands: &[String]) -> Option<Vec<f32>> {
-        Some(
-            cands
-                .iter()
-                .map(|c| {
-                    self.prefer
-                        .iter()
-                        .filter(|(w, _)| c.contains(w.as_str()))
-                        .map(|(_, s)| s)
-                        .sum()
-                })
-                .collect(),
-        )
-    }
-
-    fn predict(&mut self, _: &str, _: usize, _: f32, _: &dyn Fn() -> bool) -> Option<String> {
-        self.ghost.clone()
-    }
-
-    fn name(&self) -> &str {
-        "fake"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    struct FakeModel {
+        prefer: Vec<(String, f32)>,
+        ghost: Option<String>,
+    }
+
+    impl LanguageModel for FakeModel {
+        fn score(&mut self, _: &str, cands: &[String]) -> Option<Vec<f32>> {
+            Some(
+                cands
+                    .iter()
+                    .map(|c| {
+                        self.prefer
+                            .iter()
+                            .filter(|(w, _)| c.contains(w.as_str()))
+                            .map(|(_, s)| s)
+                            .sum()
+                    })
+                    .collect(),
+            )
+        }
+
+        fn predict(&mut self, _: &str, _: usize, _: f32, _: &dyn Fn() -> bool) -> Option<String> {
+            self.ghost.clone()
+        }
+
+        fn name(&self) -> &str {
+            "fake"
+        }
+    }
 
     fn job(c: &[&str]) -> LlmJob {
         LlmJob {
@@ -947,6 +1036,105 @@ mod tests {
         };
         assert_eq!(p.run_until(&j, &stale), None);
         assert!(*steps.lock().unwrap() <= 3);
+    }
+
+    #[test]
+    fn finished_contexts_are_forgotten() {
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(NullModel),
+            PredictorConfig {
+                debounce: Duration::ZERO,
+                ..PredictorConfig::default()
+            },
+        ));
+        worker.submit(job(&["a"]));
+        worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.shared.lock().latest.is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn accelerated_models_wait_less() {
+        struct Gpu;
+        impl LanguageModel for Gpu {
+            fn score(&mut self, _: &str, _: &[String]) -> Option<Vec<f32>> {
+                None
+            }
+            fn predict(
+                &mut self,
+                _: &str,
+                _: usize,
+                _: f32,
+                _: &dyn Fn() -> bool,
+            ) -> Option<String> {
+                None
+            }
+            fn name(&self) -> &str {
+                "gpu"
+            }
+            fn accelerated(&self) -> bool {
+                true
+            }
+        }
+        let cfg = PredictorConfig::default();
+        assert_eq!(
+            Predictor::new(Box::new(Gpu), cfg.clone()).debounce(),
+            cfg.gpu_debounce
+        );
+        assert_eq!(
+            Predictor::new(Box::new(NullModel), cfg.clone()).debounce(),
+            cfg.debounce
+        );
+    }
+
+    #[test]
+    fn idle_model_is_unloaded_and_reloaded_on_demand() {
+        struct Source(Arc<Mutex<Vec<&'static str>>>);
+        impl ModelSource for Source {
+            fn load(&mut self) -> Option<Box<dyn LanguageModel>> {
+                self.0.lock().unwrap().push("load");
+                Some(Box::new(FakeModel {
+                    prefer: vec![("b".into(), 9.0)],
+                    ghost: None,
+                }))
+            }
+            fn unloaded(&mut self) {
+                self.0.lock().unwrap().push("unload");
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let worker = PredictorWorker::spawn_unloading(
+            Predictor::new(
+                Box::new(FakeModel {
+                    prefer: vec![("b".into(), 9.0)],
+                    ghost: None,
+                }),
+                PredictorConfig {
+                    debounce: Duration::ZERO,
+                    ..PredictorConfig::default()
+                },
+            ),
+            Duration::from_millis(50),
+            Box::new(Source(Arc::clone(&events))),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while events.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.submit(job(&["a", "b"]));
+        let r = worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(r.best, Some(1));
+        assert_eq!(*events.lock().unwrap(), ["unload", "load"]);
     }
 
     #[test]
