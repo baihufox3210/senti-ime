@@ -2,7 +2,6 @@
 
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/keysym.h>
-#include <fcitx-utils/standardpaths.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
@@ -13,13 +12,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
-#include <unistd.h>
 #include <utility>
 
 namespace {
 
-constexpr char kDaemonConfig[] = "senti-ime/config";
 constexpr int kPageSize = 9;
 constexpr int kMinCandidateColumns = 6;
 
@@ -57,6 +56,32 @@ std::optional<bool> parseSwitch(std::string v) {
 }
 
 const char *onOff(bool on) { return on ? "on" : "off"; }
+
+std::filesystem::path daemonConfigPath() {
+    const char *xdg = std::getenv("XDG_CONFIG_HOME");
+    std::filesystem::path base;
+    if (xdg && *xdg) {
+        base = xdg;
+    } else if (const char *home = std::getenv("HOME")) {
+        base = std::filesystem::path(home) / ".config";
+    }
+    return base / "senti-ime" / "config";
+}
+
+bool saveAtomically(const std::filesystem::path &path, const std::string &text) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!(out << text) || !out.flush()) return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (!ec) return true;
+    std::filesystem::remove(tmp, ec);
+    return false;
+}
 
 uint32_t namedKey(fcitx::KeySym s) {
     switch (s) {
@@ -174,8 +199,7 @@ void SentiImeEngine::reloadConfig() {
     for (auto *opt : {&config_.similarSounds, &config_.wrongTones, &config_.typoFixing}) {
         opt->setValue(opt->defaultValue());
     }
-    const auto &paths = fcitx::StandardPaths::global();
-    std::ifstream in(paths.userDirectory(fcitx::StandardPathsType::Config) / kDaemonConfig);
+    std::ifstream in(daemonConfigPath());
     for (std::string line; std::getline(in, line);) {
         line = line.substr(0, line.find('#'));
         auto eq = line.find('=');
@@ -194,13 +218,7 @@ void SentiImeEngine::setConfig(const fcitx::RawConfig &raw) {
     std::string text = std::string("similar_sounds = ") + onOff(*config_.similarSounds) +
                        "\nwrong_tones = " + onOff(*config_.wrongTones) +
                        "\ntypo_fixing = " + onOff(*config_.typoFixing) + "\n";
-    const auto &paths = fcitx::StandardPaths::global();
-    std::error_code ec;
-    std::filesystem::create_directories(
-        paths.userDirectory(fcitx::StandardPathsType::Config) / "senti-ime", ec);
-    paths.safeSave(fcitx::StandardPathsType::Config, kDaemonConfig, [&text](int fd) {
-        return ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-    });
+    saveAtomically(daemonConfigPath(), text);
 }
 
 void SentiImeEngine::notify(const std::string &text) {

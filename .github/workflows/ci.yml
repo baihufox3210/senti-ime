@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y cmake libfcitx5core-dev
+      - run: sudo apt-get update && sudo apt-get install -y cmake libfcitx5core-dev fcitx5-modules-dev
       - run: cmake -S shells/fcitx5 -B build/fcitx5 -DRUST_PROFILE=release
       - run: cmake --build build/fcitx5
 
