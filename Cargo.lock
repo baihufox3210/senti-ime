@@ -277,6 +277,8 @@ name = "ime-cli"
 version = "0.1.0"
 dependencies = [
  "ime-core",
+ "ime-history",
+ "ime-platform",
  "ime-predictor",
  "ime-protocol",
 ]

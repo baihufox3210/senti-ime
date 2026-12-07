@@ -42,8 +42,6 @@ const PRUNE_CHECK: Duration = Duration::from_secs(600);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
 const WORD_MAX_CHARS: usize = 6;
-const HISTORY_FILE: &str = "history.log";
-const HISTORY_KEY: &str = "history";
 #[cfg(feature = "llama")]
 const MODEL_FILE: &str = "models/model.gguf";
 
@@ -173,8 +171,10 @@ fn boosted(base: &MemLexicon, rec: &mut Recorder) -> MemLexicon {
 }
 
 fn open_history() -> Option<Recorder> {
-    let path = paths::data_dir().join(HISTORY_FILE);
-    let key = match FileKeyStore::new(paths::config_dir().join("keys")).get_or_create(HISTORY_KEY) {
+    let path = paths::data_dir().join(ime_history::FILE_NAME);
+    let key = match FileKeyStore::new(paths::config_dir().join("keys"))
+        .get_or_create(ime_history::KEY_NAME)
+    {
         Ok(k) => k,
         Err(e) => {
             log!("無法取得紀錄金鑰，本次停用輸入紀錄：{e}");

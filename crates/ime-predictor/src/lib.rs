@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "llama")]
 pub mod llama;
+#[cfg(feature = "llama")]
+mod softmax;
 
 pub trait LanguageModel: Send {
     fn score(&mut self, context: &str, candidates: &[String]) -> Option<Vec<f32>>;
@@ -52,8 +54,8 @@ pub struct PredictorConfig {
 impl Default for PredictorConfig {
     fn default() -> Self {
         PredictorConfig {
-            switch_margin: 2.0,
-            min_switch_margin: 1.0,
+            switch_margin: 3.0,
+            min_switch_margin: 3.0,
             ghost_max_chars: 8,
             ghost_min_prob: 0.3,
             max_context_chars: 200,
@@ -129,9 +131,7 @@ impl Predictor {
 
     fn margin(&self, job: &LlmJob, i: usize) -> f32 {
         match (job.cost(0), job.cost(i)) {
-            (Some(c0), Some(ci)) => {
-                (self.cfg.min_switch_margin + (ci - c0).max(0.0)).min(self.cfg.switch_margin)
-            }
+            (Some(c0), Some(ci)) => self.cfg.min_switch_margin + (ci - c0).max(0.0),
             _ => self.cfg.switch_margin,
         }
     }
@@ -160,42 +160,82 @@ impl Predictor {
     }
 
     pub fn run_until(&mut self, job: &LlmJob, stale: &dyn Fn() -> bool) -> Option<LlmResult> {
+        let best = self.rerank(job);
+        if stale() {
+            return None;
+        }
+        let ghost = self.ghost(job, best, stale)?;
+        Some(LlmResult {
+            best,
+            ghost,
+            ..LlmResult::empty(job)
+        })
+    }
+
+    pub fn rerank(&mut self, job: &LlmJob) -> Option<usize> {
         let context = tail(&job.context, self.cfg.max_context_chars);
         let scoring = if context.trim().is_empty() {
             NEUTRAL_CONTEXT
         } else {
             context
         };
-        let best = self.pick(scoring, job);
-        if stale() {
-            return None;
+        self.pick(scoring, job)
+    }
+
+    pub fn wants_ghost(&self, job: &LlmJob) -> bool {
+        job.want_prediction && self.cfg.ghost_max_chars > 0
+    }
+
+    pub fn ghost(
+        &mut self,
+        job: &LlmJob,
+        best: Option<usize>,
+        stale: &dyn Fn() -> bool,
+    ) -> Option<Option<String>> {
+        if !self.wants_ghost(job) {
+            return Some(None);
         }
-        let ghost = if job.want_prediction && self.cfg.ghost_max_chars > 0 {
-            job.candidates
-                .get(best.unwrap_or(0))
-                .and_then(|shown| {
-                    let text = format!("{context}{shown}");
-                    let raw = self.model.predict(
-                        &text,
-                        self.cfg.ghost_max_chars,
-                        self.cfg.ghost_min_prob,
-                        stale,
-                    )?;
-                    trim_prediction(&raw, self.cfg.ghost_max_chars)
-                })
-                .map(|g| g.trim_end().to_string())
-                .filter(|g| g.chars().any(char::is_alphanumeric))
-        } else {
-            None
-        };
+        let context = tail(&job.context, self.cfg.max_context_chars);
+        let ghost = job
+            .candidates
+            .get(best.unwrap_or(0))
+            .and_then(|shown| {
+                let text = format!("{context}{shown}");
+                let raw = self.model.predict(
+                    &text,
+                    self.cfg.ghost_max_chars,
+                    self.cfg.ghost_min_prob,
+                    stale,
+                )?;
+                trim_prediction(&raw, self.cfg.ghost_max_chars)
+            })
+            .map(|g| g.trim_end().to_string())
+            .filter(|g| g.chars().any(char::is_alphanumeric));
+        (!stale()).then_some(ghost)
+    }
+
+    fn work(&mut self, job: &LlmJob, stale: &dyn Fn() -> bool, send: &dyn Fn(LlmResult) -> bool) {
+        let best = self.rerank(job);
         if stale() {
-            return None;
+            return;
         }
-        Some(LlmResult {
+        let result = |best, ghost| LlmResult {
             best,
             ghost,
             ..LlmResult::empty(job)
-        })
+        };
+        if !self.wants_ghost(job) {
+            send(result(best, None));
+            return;
+        }
+        if best.is_some() && !send(result(best, None)) {
+            return;
+        }
+        if let Some(ghost) = self.ghost(job, best, stale)
+            && (best.is_none() || ghost.is_some())
+        {
+            send(result(None, ghost));
+        }
     }
 }
 
@@ -231,12 +271,8 @@ impl PredictorWorker {
                 predictor.model.warm_up();
                 while let Some(job) = worker.next(debounce) {
                     let stale = || !worker.is_current(&job);
-                    let Some(res) = predictor.run_until(&job, &stale) else {
-                        continue;
-                    };
-                    if tx.send(res).is_err() {
-                        break;
-                    }
+                    let send = |res| tx.send(res).is_ok();
+                    predictor.work(&job, &stale, &send);
                 }
             })
             .expect("無法建立預測執行緒");
@@ -477,18 +513,22 @@ mod tests {
     }
 
     #[test]
-    fn close_decoder_costs_lower_the_margin() {
+    fn decoder_cost_gap_raises_the_margin() {
+        let scores = Some(vec![-28.5, -24.0, -22.0]);
         let mut j = job(&["片你的", "騙你的", "遍你的"]);
-        j.costs = vec![Some(10.0), Some(10.1), Some(14.0)];
-        let (mut p, _) = scripted(Some(vec![-28.5, -27.0, -27.2]), None);
-        assert_eq!(p.run(&j).best, Some(1));
-
-        j.costs = vec![Some(10.0), Some(13.0), Some(14.0)];
-        let (mut p, _) = scripted(Some(vec![-28.5, -27.0, -27.2]), None);
-        assert_eq!(p.run(&j).best, None);
+        let cases = [
+            (vec![Some(10.0), Some(10.1), Some(14.0)], Some(1)),
+            (vec![Some(10.0), Some(13.0), Some(14.0)], None),
+            (vec![Some(10.0), Some(10.1), Some(11.0)], Some(2)),
+        ];
+        for (costs, want) in cases {
+            j.costs = costs;
+            let (mut p, _) = scripted(scores.clone(), None);
+            assert_eq!(p.run(&j).best, want, "{:?}", j.costs);
+        }
 
         j.costs = vec![Some(10.0), None, None];
-        let (mut p, _) = scripted(Some(vec![-28.5, -27.0, -27.2]), None);
+        let (mut p, _) = scripted(Some(vec![-28.5, -26.0, -27.0]), None);
         assert_eq!(p.run(&j).best, None);
     }
 
@@ -757,6 +797,81 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [(1, 5), (2, 1)]);
+        assert!(
+            worker
+                .results()
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_sends_the_correction_before_the_ghost() {
+        struct Gated(Arc<(Mutex<bool>, Condvar)>);
+        impl LanguageModel for Gated {
+            fn score(&mut self, _: &str, c: &[String]) -> Option<Vec<f32>> {
+                Some((0..c.len()).map(|i| i as f32 * 5.0).collect())
+            }
+            fn predict(
+                &mut self,
+                _: &str,
+                _: usize,
+                _: f32,
+                _: &dyn Fn() -> bool,
+            ) -> Option<String> {
+                let (lock, cv) = &*self.0;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                Some("出門".into())
+            }
+            fn name(&self) -> &str {
+                "gated"
+            }
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(Gated(Arc::clone(&gate))),
+            PredictorConfig {
+                debounce: Duration::ZERO,
+                ..PredictorConfig::default()
+            },
+        ));
+        let mut j = job(&["很糟", "很好"]);
+        j.want_prediction = true;
+        worker.submit(j);
+        let first = worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!((first.best, first.ghost.as_deref()), (Some(1), None));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let second = worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!((second.best, second.ghost.as_deref()), (None, Some("出門")));
+    }
+
+    #[test]
+    fn worker_sends_one_result_when_nothing_changes() {
+        let worker = PredictorWorker::spawn(Predictor::new(
+            Box::new(NullModel),
+            PredictorConfig {
+                debounce: Duration::ZERO,
+                ..PredictorConfig::default()
+            },
+        ));
+        let mut j = job(&["a", "b"]);
+        j.want_prediction = true;
+        worker.submit(j.clone());
+        let r = worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(r, LlmResult::empty(&j));
         assert!(
             worker
                 .results()

@@ -1,6 +1,7 @@
 use crate::syllable::{Syllable, Tone};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
 const PENDING_PENALTY: f32 = 0.3;
@@ -216,25 +217,58 @@ pub fn bigram_before(lex: &dyn Lexicon, prev: &str, after: &str) -> f32 {
 
 #[derive(Debug, Default, Clone)]
 pub struct MemLexicon {
-    map: Arc<HashMap<Box<[Syllable]>, Vec<Entry>>>,
-    variants: Arc<HashMap<Syllables, Vec<Syllables>>>,
-    prefixes: Arc<HashSet<Box<[Syllable]>>>,
-    max_len: usize,
+    index: Arc<Index>,
     common: Arc<HashSet<Syllable>>,
     boost: HashMap<String, f32>,
     bigrams: Arc<HashMap<String, HashMap<String, f32>>>,
     total: f64,
-    user: Arc<UserWords>,
+    user: Arc<Index>,
     exact_sounds: bool,
     exact_tones: bool,
 }
 
 #[derive(Debug, Default)]
-struct UserWords {
-    map: HashMap<Syllables, Vec<Entry>>,
-    variants: HashMap<Syllables, Vec<Syllables>>,
-    prefixes: HashSet<Syllables>,
+struct Index {
+    words: BTreeMap<Syllables, Vec<(Syllables, Vec<Entry>)>>,
     max_len: usize,
+}
+
+impl Index {
+    fn entries_mut(&mut self, key: Syllables) -> &mut Vec<Entry> {
+        self.max_len = self.max_len.max(key.len());
+        let group = self.words.entry(toneless(&key)).or_default();
+        let i = match group.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                group.push((key, Vec::new()));
+                group.len() - 1
+            }
+        };
+        &mut group[i].1
+    }
+
+    fn get(&self, key: &[Syllable]) -> Option<&Vec<Entry>> {
+        self.words
+            .get(&*toneless(key))?
+            .iter()
+            .find(|(k, _)| **k == *key)
+            .map(|(_, v)| v)
+    }
+
+    fn sounding(&self, base: &[Syllable]) -> &[(Syllables, Vec<Entry>)] {
+        self.words.get(base).map_or(&[], Vec::as_slice)
+    }
+
+    fn has_prefix(&self, base: &[Syllable]) -> bool {
+        self.words
+            .range::<[Syllable], _>((Bound::Included(base), Bound::Unbounded))
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(base))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Syllables, &Vec<Entry>)> {
+        self.words.values().flatten().map(|(k, v)| (k, v))
+    }
 }
 
 impl MemLexicon {
@@ -251,41 +285,28 @@ impl MemLexicon {
 
     fn build(counts: HashMap<(Box<[Syllable]>, String), f64>) -> Self {
         let total: f64 = counts.values().sum();
-        let mut map: HashMap<Box<[Syllable]>, Vec<Entry>> = HashMap::new();
-        let mut prefixes: HashSet<Box<[Syllable]>> = HashSet::new();
-        let mut max_len = 0;
+        let mut index = Index::default();
         let mut common = HashSet::new();
         let participation = char_participation(&counts);
 
         for ((syls, text), freq) in counts {
-            max_len = max_len.max(syls.len());
             if let [y] = *syls
                 && freq >= COMMON_CHAR_FREQ
                 && text.chars().count() == 1
             {
                 common.insert(y);
             }
-            for i in 1..=syls.len() {
-                prefixes.insert(toneless(&syls[..i]));
-            }
             let cost = (total / freq).ln() as f32;
-            map.entry(syls).or_default().push(Entry { text, cost });
+            index.entries_mut(syls).push(Entry { text, cost });
         }
-        for (key, v) in map.iter_mut() {
+        for (key, v) in index.words.values_mut().flatten() {
             if let [y] = **key {
                 apply_char_prior(y, v, &participation);
             }
             v.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.text.cmp(&b.text)));
         }
-        let mut variants: HashMap<Syllables, Vec<Syllables>> = HashMap::new();
-        for key in map.keys() {
-            variants.entry(toneless(key)).or_default().push(key.clone());
-        }
         MemLexicon {
-            map: Arc::new(map),
-            variants: Arc::new(variants),
-            prefixes: Arc::new(prefixes),
-            max_len,
+            index: Arc::new(index),
             common: Arc::new(common),
             boost: HashMap::new(),
             bigrams: Arc::default(),
@@ -331,13 +352,31 @@ impl MemLexicon {
     }
 
     pub fn len(&self) -> usize {
-        self.map.values().map(Vec::len).sum()
+        self.index.iter().map(|(_, v)| v.len()).sum()
+    }
+
+    pub fn word_readings(&self) -> HashMap<String, Vec<Syllable>> {
+        let mut best: HashMap<&str, (f32, &[Syllable])> = HashMap::new();
+        for (key, entries) in self.index.iter() {
+            for e in entries {
+                if e.text.chars().count() == key.len()
+                    && best
+                        .get(e.text.as_str())
+                        .is_none_or(|&(c, k)| (e.cost, &**key) < (c, k))
+                {
+                    best.insert(&e.text, (e.cost, key));
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(text, (_, key))| (text.to_string(), key.to_vec()))
+            .collect()
     }
 
     pub fn readings(&self, text: &str) -> Option<Vec<Syllable>> {
         let wanted: HashSet<char> = text.chars().collect();
         let mut best: HashMap<char, (f32, Syllable)> = HashMap::new();
-        for (key, entries) in self.map.iter() {
+        for (key, entries) in self.index.iter() {
             let [syl] = **key else {
                 continue;
             };
@@ -357,7 +396,7 @@ impl MemLexicon {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.index.words.is_empty()
     }
 
     pub fn set_boost(&mut self, boost: HashMap<String, f32>) {
@@ -383,7 +422,7 @@ impl MemLexicon {
     }
 
     pub fn with_user_words(&self, words: &[(String, String, u32)]) -> Self {
-        let mut user = UserWords::default();
+        let mut user = Index::default();
         for (zhuyin, text, n) in words {
             let Some(key) = zhuyin
                 .split_whitespace()
@@ -397,20 +436,12 @@ impl MemLexicon {
             }
             let own = (self.total.max(1.0) / (USER_WORD_FREQ * f64::from(*n))).ln() as f32;
             let top = self
-                .map
+                .index
                 .get(&key)
                 .and_then(|v| v.first())
                 .map(|e| e.cost - 0.1);
             let cost = top.map_or(own, |t| t.min(own));
-            user.max_len = user.max_len.max(key.len());
-            for i in 1..=key.len() {
-                user.prefixes.insert(toneless(&key[..i]));
-            }
-            let keys = user.variants.entry(toneless(&key)).or_default();
-            if !keys.contains(&key) {
-                keys.push(key.clone());
-            }
-            user.map.entry(key).or_default().push(Entry {
+            user.entries_mut(key).push(Entry {
                 text: text.clone(),
                 cost,
             });
@@ -421,16 +452,7 @@ impl MemLexicon {
         }
     }
 
-    fn accumulate<'a>(
-        &'a self,
-        map: &'a HashMap<Syllables, Vec<Entry>>,
-        syls: &[Syllable],
-        penalty: f32,
-        best: &mut HashMap<&'a str, f32>,
-    ) {
-        let Some(entries) = map.get(syls) else {
-            return;
-        };
+    fn accumulate<'a>(&self, entries: &'a [Entry], penalty: f32, best: &mut HashMap<&'a str, f32>) {
         for e in entries {
             let boost = self.boost.get(e.text.as_str()).copied().unwrap_or(0.0);
             let cost = e.cost + penalty - boost;
@@ -449,17 +471,13 @@ impl Lexicon for MemLexicon {
             .chain(alternatives.iter().map(|q| (q, FUZZY_SOUND_PENALTY)));
         let mut best: HashMap<&str, f32> = HashMap::new();
         let queries: Vec<(&Syllables, f32)> = queries.collect();
-        let indexes = [
-            (&*self.map, &*self.variants),
-            (&self.user.map, &self.user.variants),
-        ];
-        for (map, variants) in indexes {
+        for index in [&*self.index, &*self.user] {
             for &(query, extra) in &queries {
-                for key in variants.get(query).into_iter().flatten() {
+                for (key, entries) in index.sounding(query) {
                     let Some(penalty) = self.tone_penalty(syls, key, extra > 0.0) else {
                         continue;
                     };
-                    self.accumulate(map, key, extra + penalty, &mut best);
+                    self.accumulate(entries, extra + penalty, &mut best);
                 }
             }
         }
@@ -476,12 +494,12 @@ impl Lexicon for MemLexicon {
     }
 
     fn max_word_len(&self) -> usize {
-        self.max_len.max(self.user.max_len).max(1)
+        self.index.max_len.max(self.user.max_len).max(1)
     }
 
     fn has_prefix(&self, syls: &[Syllable]) -> bool {
         let base = toneless(syls);
-        let known = |q: &Syllables| self.prefixes.contains(q) || self.user.prefixes.contains(q);
+        let known = |q: &Syllables| self.index.has_prefix(q) || self.user.has_prefix(q);
         syls.is_empty() || known(&base) || self.sound_queries(&base).iter().any(known)
     }
 
@@ -944,7 +962,7 @@ mod tests {
         assert_eq!(lex.bigram("他", "在"), 1.5);
         assert_eq!(lex.bigram("在", "他"), 0.0);
         assert_eq!(base.bigram("他", "在"), 0.0);
-        assert!(Arc::ptr_eq(&base.map, &lex.map));
+        assert!(Arc::ptr_eq(&base.index, &lex.index));
     }
 
     #[test]
@@ -975,7 +993,21 @@ mod tests {
             texts(&base.lookup(&syls("ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ"))),
             vec!["王曉明"]
         );
-        assert!(Arc::ptr_eq(&base.map, &lex.map));
+        assert!(Arc::ptr_eq(&base.index, &lex.index));
+    }
+
+    #[test]
+    fn word_readings_keep_the_reading_of_each_word() {
+        let lex = MemLexicon::from_tsv(
+            "行\tㄒㄧㄥˊ\t90\n行\tㄏㄤˊ\t10\n銀行\tㄧㄣˊ ㄏㄤˊ\t50\n銀\tㄧㄣˊ\t5\n",
+        )
+        .unwrap();
+        let readings = lex.word_readings();
+        let text =
+            |w: &str| -> Vec<String> { readings[w].iter().map(ToString::to_string).collect() };
+        assert_eq!(text("銀行"), ["ㄧㄣˊ", "ㄏㄤˊ"]);
+        assert_eq!(text("行"), ["ㄒㄧㄥˊ"]);
+        assert!(!readings.contains_key("銀行行"));
     }
 
     #[test]
@@ -992,7 +1024,7 @@ mod tests {
     fn with_boost_shares_entries_and_leaves_the_original_unchanged() {
         let base = MemLexicon::from_tsv("甲\tㄐㄧㄚˇ\t2\n乙\tㄐㄧㄚˇ\t1\n").unwrap();
         let boosted = base.with_boost(HashMap::from([("乙".to_string(), 5.0)]));
-        assert!(Arc::ptr_eq(&base.map, &boosted.map));
+        assert!(Arc::ptr_eq(&base.index, &boosted.index));
         assert_eq!(texts(&base.lookup(&syls("ㄐㄧㄚˇ"))), vec!["甲", "乙"]);
         assert_eq!(texts(&boosted.lookup(&syls("ㄐㄧㄚˇ"))), vec!["乙", "甲"]);
     }

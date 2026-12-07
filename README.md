@@ -177,6 +177,14 @@ IME_LLAMA_MODEL=/usr/share/senti-ime/models/model.gguf \
   cargo run --release -p ime-cli --features vulkan -- eval --llm eval/hard.tsv
 ```
 
+`replay` measures accuracy on your own typing. It decrypts your local input history, turns each committed sentence back into Dachen keys using the lexicon's readings, types it again and prints only totals. With `--llm` it also counts how many sentences the language model fixed or broke. `--show` additionally prints the sentences it got wrong, to the terminal only. History only keeps Chinese words, so text around English and punctuation is joined together.
+
+```sh
+IME_LEXICON=/usr/share/senti-ime/lexicon.tsv IME_ENGLISH=/usr/share/senti-ime/english.txt \
+IME_LLAMA_MODEL=/usr/share/senti-ime/models/model.gguf \
+  cargo run --release -p ime-cli --features vulkan -- replay --llm
+```
+
 | Crate | Content |
 |---|---|
 | `ime-protocol` | Wire protocol between the daemon and the input method shells |

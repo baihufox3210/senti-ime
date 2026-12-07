@@ -5,11 +5,16 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use ime_core::decoder::{Decoder, SegKind, Segment};
+use ime_core::keymap::{Keymap, ZhuyinKey};
 use ime_core::segment::{Span, segment};
+use ime_core::syllable::{Syllable, Tone};
 use ime_core::{
     Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon, english, raw_from_str,
 };
+use ime_history::{FileStore, HistoryEvent, HistoryStore};
+use ime_platform::{FileKeyStore, paths};
 use ime_protocol::{CtxId, KeyEvent, ShellMsg};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
@@ -22,6 +27,9 @@ const USAGE: &str = "\
   ime-cli eval [--llm] <cases.tsv>
                                  跑評估集（按鍵<TAB>期望文字[<TAB>前文]），有失敗案例時結束碼為 1；
                                  --llm 透過完整輸入引擎與語言模型轉換（需 llama 功能）
+  ime-cli replay [--llm] [--show]
+                                 用自己的輸入紀錄評估：把送出過的句子依詞庫讀音轉回大千按鍵重打，
+                                 只印統計數字；--show 另外列出轉錯的句子（只輸出到終端機）
 
 環境變數：
   IME_LEXICON      中文詞庫路徑，未設定時使用內建範例
@@ -273,6 +281,122 @@ fn eval(ime: &Ime, path: &str, llm: bool) -> CliResult<ExitCode> {
     })
 }
 
+const REPLAY_CONTEXT_SECS: u64 = 600;
+
+fn dachen_keys(syl: &Syllable) -> Option<String> {
+    let km = Dachen;
+    let find = |want: ZhuyinKey| km.keys().into_iter().find(|&k| km.map(k) == Some(want));
+    let mut out = String::new();
+    for part in [
+        syl.initial.map(ZhuyinKey::Initial),
+        syl.medial.map(ZhuyinKey::Medial),
+        syl.rime.map(ZhuyinKey::Rime),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push(find(part)?);
+    }
+    out.push(find(ZhuyinKey::Tone(syl.tone.unwrap_or(Tone::T1)))?);
+    Some(out)
+}
+
+fn sentence_keys(words: &[String], readings: &HashMap<String, Vec<Syllable>>) -> Option<String> {
+    let mut keys = String::new();
+    for w in words {
+        let syls: Vec<&Syllable> = match readings.get(w) {
+            Some(s) => s.iter().collect(),
+            None => w
+                .chars()
+                .map(|c| readings.get(c.encode_utf8(&mut [0; 4]) as &str)?.first())
+                .collect::<Option<_>>()?,
+        };
+        for syl in syls {
+            keys.push_str(&dachen_keys(syl)?);
+        }
+    }
+    Some(keys)
+}
+
+fn open_history() -> CliResult<FileStore> {
+    let keys = FileKeyStore::new(paths::config_dir().join("keys"));
+    let path = paths::data_dir().join(ime_history::FILE_NAME);
+    if !keys.has(ime_history::KEY_NAME) || !path.is_file() {
+        return Err(format!("找不到輸入紀錄：{}", path.display()).into());
+    }
+    let key = keys.get_or_create(ime_history::KEY_NAME)?;
+    Ok(FileStore::open(path, &key)?)
+}
+
+fn replay(ime: &Ime, llm: bool, show: bool) -> CliResult<ExitCode> {
+    if llm && !cfg!(feature = "llama") {
+        return Err("--llm 需要以 llama 功能編譯：cargo run -p ime-cli --features llama".into());
+    }
+    let events = open_history()?.events()?;
+    let readings = ime.lex.word_readings();
+    let mut typist = Typist::new(ime, llm)?;
+    let mut plain = Typist::new(ime, false)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let (mut total, mut ok, mut skipped) = (0usize, 0usize, 0usize);
+    let (mut fixed, mut broken) = (0usize, 0usize);
+    let (mut chars, mut right) = (0usize, 0usize);
+    let mut last: HashMap<String, (u64, String)> = HashMap::new();
+
+    for (ts, ev) in events {
+        let HistoryEvent::Committed { program, words } = ev else {
+            continue;
+        };
+        let want = words.concat();
+        if want.is_empty() {
+            continue;
+        }
+        let Some(keys) = sentence_keys(&words, &readings) else {
+            skipped += 1;
+            continue;
+        };
+        let context = last
+            .get(&program)
+            .filter(|(at, _)| ts.saturating_sub(*at) <= REPLAY_CONTEXT_SECS)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
+        let got = typist.convert(&keys, &context);
+        if llm {
+            let base = plain.convert(&keys, &context);
+            fixed += usize::from(base != want && got == want);
+            broken += usize::from(base == want && got != want);
+        }
+        total += 1;
+        chars += want.chars().count();
+        right += want
+            .chars()
+            .zip(got.chars())
+            .filter(|(a, b)| a == b)
+            .count();
+        if got == want {
+            ok += 1;
+        } else if show {
+            writeln!(out, "✗ 期望 {want}\n  得到 {got}")?;
+        }
+        last.insert(program, (ts, want));
+    }
+
+    if total == 0 {
+        return Err("輸入紀錄裡沒有可重打的句子".into());
+    }
+    let pct = |a: usize, b: usize| a as f64 * 100.0 / b.max(1) as f64;
+    writeln!(
+        out,
+        "整句正確 {ok}/{total}（{:.1}%），逐字正確 {right}/{chars}（{:.1}%），找不到讀音而略過 {skipped} 句",
+        pct(ok, total),
+        pct(right, chars)
+    )?;
+    if llm {
+        writeln!(out, "語言模型改對 {fixed} 句、改錯 {broken} 句")?;
+    }
+    out.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run() -> CliResult<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -294,6 +418,14 @@ fn run() -> CliResult<ExitCode> {
             [flag, path] if flag == "--llm" => eval(&Ime::load()?, path, true),
             _ => Err("用法：ime-cli eval [--llm] <cases.tsv>".into()),
         },
+        "replay" => {
+            let llm = rest.iter().any(|a| a == "--llm");
+            let show = rest.iter().any(|a| a == "--show");
+            if rest.iter().any(|a| a != "--llm" && a != "--show") {
+                return Err("用法：ime-cli replay [--llm] [--show]".into());
+            }
+            replay(&Ime::load()?, llm, show)
+        }
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -315,4 +447,28 @@ fn main() -> ExitCode {
         eprintln!("錯誤：{e}");
         ExitCode::from(2)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentences_turn_back_into_dachen_keys() {
+        let lex = MemLexicon::from_tsv(
+            "你\tㄋㄧˇ\t10\n他\tㄊㄚ\t10\n吃\tㄔ\t10\n飯\tㄈㄢˋ\t10\n了\tㄌㄜ˙\t10\n銀行\tㄧㄣˊ ㄏㄤˊ\t5\n",
+        )
+        .unwrap();
+        let readings = lex.word_readings();
+        let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            sentence_keys(&words(&["你", "吃飯了"]), &readings).as_deref(),
+            Some("su3t z04xk7")
+        );
+        assert_eq!(
+            sentence_keys(&words(&["他", "銀行"]), &readings).as_deref(),
+            Some("w8 up6c;6")
+        );
+        assert_eq!(sentence_keys(&words(&["她"]), &readings), None);
+    }
 }

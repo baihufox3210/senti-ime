@@ -43,7 +43,7 @@ const PALATAL: &str = "ㄐㄑㄒ";
 const VELAR: &str = "ㄍㄎㄏ";
 const LABIAL: &str = "ㄅㄆㄇㄈ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Syllable {
     pub initial: Option<char>,
     pub medial: Option<char>,

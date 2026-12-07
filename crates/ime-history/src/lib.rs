@@ -16,6 +16,8 @@ const MANUAL_PROGRAM: &str = "manual";
 const RECENCY_HALF_LIFE_DAYS: f32 = 60.0;
 const MANUAL_WEIGHT: u32 = 5;
 
+pub const FILE_NAME: &str = "history.log";
+pub const KEY_NAME: &str = "history";
 pub const KEY_LEN: usize = 32;
 pub type Key = [u8; KEY_LEN];
 

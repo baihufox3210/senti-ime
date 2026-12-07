@@ -34,7 +34,7 @@ impl Default for EngineConfig {
             context_chars: 400,
             costs: Costs::default(),
             enable_llm: true,
-            max_llm_candidates: 5,
+            max_llm_candidates: 7,
             page_size: 9,
             max_contexts: 256,
             decode: DecodeConfig {
@@ -103,6 +103,8 @@ const EN_CANDIDATES: usize = 26;
 const LEARN_MIN_CHARS: usize = 2;
 const LEARN_MAX_CHARS: usize = 6;
 const EN_LLM_VARIANTS: usize = 6;
+const NBEST_PER_CANDIDATE: usize = 8;
+const REPEAT_COST: f32 = 4.0;
 const EN_VARIANTS_PER_WORD: usize = 3;
 
 #[derive(Debug, Clone)]
@@ -479,6 +481,79 @@ pub struct Engine {
     ctxs: HashMap<CtxId, CtxState>,
     effects: Vec<Effect>,
     tick: u64,
+}
+
+struct Variant {
+    text: String,
+    cost: f32,
+    alts: Vec<(Range<usize>, String)>,
+    bounds: Vec<usize>,
+}
+
+struct Sentence<'a> {
+    text: &'a str,
+    bounds: &'a [usize],
+    cost: f32,
+}
+
+fn edit_span(base: &[char], base_bounds: &[usize], cand: &Sentence) -> Option<Range<usize>> {
+    let chars: Vec<char> = cand.text.chars().collect();
+    if chars.len() != base.len() {
+        return None;
+    }
+    let mut diff = (0..chars.len()).filter(|&i| chars[i] != base[i]);
+    let first = diff.next()?;
+    let last = diff.next_back().unwrap_or(first);
+    let cuts = || base_bounds.iter().chain(cand.bounds).copied();
+    if cuts().any(|b| first < b && b <= last) {
+        return None;
+    }
+    let start = cuts().filter(|&b| b <= first).max().unwrap_or(0);
+    let end = cuts().filter(|&b| b > first).min().unwrap_or(chars.len());
+    Some(start..end)
+}
+
+fn diverse(base: &Sentence, pool: &[Sentence], slots: usize) -> Vec<usize> {
+    let chars: Vec<char> = base.text.chars().collect();
+    let mut seen: Vec<(Range<usize>, usize)> = Vec::new();
+    let mut ranked: Vec<(f32, usize)> = Vec::new();
+    let mut rest = Vec::new();
+    for (i, cand) in pool.iter().enumerate() {
+        match edit_span(&chars, base.bounds, cand) {
+            Some(span) => {
+                let rank = match seen.iter_mut().find(|(r, _)| *r == span) {
+                    Some((_, n)) => {
+                        *n += 1;
+                        *n
+                    }
+                    None => {
+                        seen.push((span, 0));
+                        0
+                    }
+                };
+                ranked.push((cand.cost + rank as f32 * REPEAT_COST, i));
+            }
+            None => rest.push(i),
+        }
+    }
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let singles: Vec<usize> = ranked.into_iter().map(|(_, i)| i).collect();
+    let lead = if slots > 2 { slots - 1 } else { slots }.min(singles.len());
+    let mut order = singles[..lead].to_vec();
+    order.extend(rest.first());
+    order.extend(&singles[lead..]);
+    order.extend(rest.iter().skip(1));
+    order.truncate(slots);
+    order
+}
+
+fn char_bounds<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<usize> {
+    parts
+        .scan(0, |end, p| {
+            *end += p.chars().count();
+            Some(*end)
+        })
+        .collect()
 }
 
 fn single_chars(cands: Vec<Candidate>) -> Vec<Candidate> {
@@ -1057,13 +1132,11 @@ impl Engine {
                 .filter(|g| g.pending)
                 .map(|g| (&g.raw, g.text.as_str()))
                 .collect();
-            for (cost, sent) in s
-                .decoder
-                .nbest_scored(&s.spans, lex, &s.locks(false), max * 2)
+            let mut pool: Vec<Variant> = Vec::new();
+            for (cost, sent) in
+                s.decoder
+                    .nbest_scored(&s.spans, lex, &s.locks(false), max * NBEST_PER_CANDIDATE)
             {
-                if candidates.len() >= max {
-                    break;
-                }
                 let keeps_pending = sent
                     .iter()
                     .filter(|g| g.pending)
@@ -1071,19 +1144,51 @@ impl Engine {
                 if !keeps_pending {
                     continue;
                 }
-                let text: String = sent.iter().map(|g| s.seg_text(g)).collect();
-                if let Some(i) = candidates.iter().position(|c| *c == text) {
-                    costs[i] = costs[i].or(Some(cost));
+                let parts: Vec<String> = sent.iter().map(|g| s.seg_text(g)).collect();
+                let text = parts.concat();
+                if text == candidates[0] {
+                    costs[0] = costs[0].or(Some(cost));
                     continue;
                 }
-                candidates.push(text);
-                costs.push(Some(cost));
-                job_alts.push(Some(
-                    sent.iter()
-                        .filter(|g| g.kind == SegKind::Zh && !g.pending && !g.locked)
-                        .map(|g| (g.raw.clone(), g.text.clone()))
-                        .collect(),
-                ));
+                if pool.iter().any(|v| v.text == text) {
+                    continue;
+                }
+                let alts = sent
+                    .iter()
+                    .filter(|g| g.kind == SegKind::Zh && !g.pending && !g.locked)
+                    .map(|g| (g.raw.clone(), g.text.clone()))
+                    .collect();
+                let bounds = char_bounds(parts.iter().map(String::as_str));
+                pool.push(Variant {
+                    text,
+                    cost,
+                    alts,
+                    bounds,
+                });
+            }
+            let parts: Vec<String> = s.segments.iter().map(|g| s.seg_text(g)).collect();
+            let bounds = char_bounds(parts.iter().map(String::as_str));
+            let base = Sentence {
+                text: &candidates[0],
+                bounds: &bounds,
+                cost: costs[0].unwrap_or(0.0),
+            };
+            let sentences: Vec<Sentence> = pool
+                .iter()
+                .map(|v| Sentence {
+                    text: &v.text,
+                    bounds: &v.bounds,
+                    cost: v.cost,
+                })
+                .collect();
+            let order = diverse(&base, &sentences, max - 1);
+            let mut pool: Vec<Option<_>> = pool.into_iter().map(Some).collect();
+            for i in order {
+                if let Some(v) = pool[i].take() {
+                    candidates.push(v.text);
+                    costs.push(Some(v.cost));
+                    job_alts.push(Some(v.alts));
+                }
             }
             let base: Vec<String> = s.segments.iter().map(|g| s.seg_text(g)).collect();
             let mut added = 0;
@@ -1817,6 +1922,27 @@ mod tests {
     }
 
     #[test]
+    fn correction_and_ghost_can_arrive_separately() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        assert!(job.want_prediction);
+        let best = job.candidates.iter().position(|c| c == "妳");
+        let fix = LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(fix).is_some());
+        let ghost = LlmResult {
+            ghost: Some("好".into()),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(ghost).is_some());
+        assert_eq!(e.composition(CTX), "妳");
+        assert_eq!(e.ctxs[&CTX].ghost.as_deref(), Some("好"));
+    }
+
+    #[test]
     fn ghost_not_requested_while_last_syllable_is_pending() {
         let mut e = engine();
         type_str(&mut e, "su3cl");
@@ -1843,6 +1969,89 @@ mod tests {
         let costs: Vec<f32> = job.costs.iter().map(|c| c.unwrap()).collect();
         assert_eq!(costs.len(), job.candidates.len());
         assert!(costs.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn llm_candidates_spread_over_edit_positions() {
+        let words = |w: &[&str]| char_bounds(w.iter().copied());
+        let pool = [
+            (
+                "你吃過犯了嘛",
+                words(&["你", "吃", "過", "犯了", "嘛"]),
+                49.2,
+            ),
+            (
+                "你吃過犯了蟆",
+                words(&["你", "吃", "過", "犯了", "蟆"]),
+                50.5,
+            ),
+            (
+                "妳吃過犯了嗎",
+                words(&["妳", "吃", "過", "犯了", "嗎"]),
+                50.9,
+            ),
+            (
+                "妳吃過犯了嘛",
+                words(&["妳", "吃", "過", "犯了", "嘛"]),
+                51.0,
+            ),
+            (
+                "你痴過犯了嗎",
+                words(&["你", "痴", "過", "犯了", "嗎"]),
+                52.0,
+            ),
+            (
+                "擬吃過犯了嗎",
+                words(&["擬", "吃", "過", "犯了", "嗎"]),
+                52.2,
+            ),
+            (
+                "你癡過犯了嗎",
+                words(&["你", "癡", "過", "犯了", "嗎"]),
+                52.3,
+            ),
+            (
+                "你吃過放了嗎",
+                words(&["你", "吃", "過", "放了", "嗎"]),
+                53.7,
+            ),
+            (
+                "你吃過飯了嗎",
+                words(&["你", "吃", "過", "飯", "了", "嗎"]),
+                53.9,
+            ),
+            ("你吃過", words(&["你", "吃", "過"]), 60.0),
+        ];
+        let sentences: Vec<Sentence> = pool
+            .iter()
+            .map(|(text, bounds, cost)| Sentence {
+                text,
+                bounds,
+                cost: *cost,
+            })
+            .collect();
+        let bounds = words(&["你", "吃", "過", "犯了", "嗎"]);
+        let base = Sentence {
+            text: "你吃過犯了嗎",
+            bounds: &bounds,
+            cost: 49.1,
+        };
+        let picked: Vec<&str> = diverse(&base, &sentences, 6)
+            .into_iter()
+            .map(|i| pool[i].0)
+            .collect();
+        assert_eq!(
+            picked,
+            [
+                "你吃過犯了嘛",
+                "妳吃過犯了嗎",
+                "你痴過犯了嗎",
+                "你吃過放了嗎",
+                "你吃過飯了嗎",
+                "妳吃過犯了嘛",
+            ]
+        );
+        assert!(diverse(&base, &sentences, 0).is_empty());
     }
 
     #[test]

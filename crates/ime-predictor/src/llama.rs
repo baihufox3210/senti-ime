@@ -1,3 +1,4 @@
+use crate::softmax::{log_sum_exp, max_and_log_sum_exp};
 use crate::{LanguageModel, drop_partial_word, trim_prediction};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -67,21 +68,16 @@ fn gpu_name() -> Option<String> {
         .map(|d| d.description)
 }
 
-fn log_prob(logits: &[f32], token: LlamaToken) -> Option<f32> {
-    let target = *logits.get(usize::try_from(token.0).ok()?)?;
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f32 = logits.iter().map(|l| (l - max).exp()).sum();
-    let lp = target - max - sum.ln();
+fn log_prob_with(logits: &[f32], lse: f32, token: LlamaToken) -> Option<f32> {
+    let lp = *logits.get(usize::try_from(token.0).ok()?)? - lse;
     lp.is_finite().then_some(lp)
 }
 
-fn argmax(logits: &[f32]) -> Option<LlamaToken> {
-    let (i, _) = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.is_finite())
-        .max_by(|a, b| a.1.total_cmp(b.1))?;
-    Some(LlamaToken(i32::try_from(i).ok()?))
+fn top(logits: &[f32]) -> Option<(LlamaToken, f32)> {
+    let (max, lse) = max_and_log_sum_exp(logits);
+    let i = logits.iter().position(|&l| l == max)?;
+    let lp = max - lse;
+    Some((LlamaToken(i32::try_from(i).ok()?), lp))
 }
 
 fn common_prefix(a: &[LlamaToken], b: &[LlamaToken]) -> usize {
@@ -95,9 +91,28 @@ fn valid_utf8(bytes: &[u8]) -> &str {
     }
 }
 
+struct Group {
+    seq: i32,
+    depth: usize,
+    members: Vec<usize>,
+}
+
+fn split_by_token(items: &[usize], key: impl Fn(usize) -> Option<LlamaToken>) -> Vec<Vec<usize>> {
+    let mut out: Vec<(LlamaToken, Vec<usize>)> = Vec::new();
+    for &i in items {
+        let Some(tok) = key(i) else { continue };
+        match out.iter_mut().find(|(t, _)| *t == tok) {
+            Some((_, v)) => v.push(i),
+            None => out.push((tok, vec![i])),
+        }
+    }
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
 const MAIN: i32 = 0;
 const SCRATCH: i32 = 1;
 const MAX_BRANCHES: usize = 8;
+const MAX_OUTPUTS: usize = 64;
 
 pub struct LlamaModel {
     ctx: ManuallyDrop<LlamaContext<'static>>,
@@ -229,36 +244,90 @@ impl LlamaModel {
         Some(())
     }
 
-    fn score_group(
+    fn score_tree(
         &mut self,
         start: usize,
-        group: &[usize],
+        items: &[usize],
         tails: &[Vec<LlamaToken>],
         scores: &mut [f32],
     ) -> Option<()> {
-        let total: usize = group.iter().map(|&i| tails[i].len() - 1).sum();
-        let mut batch = LlamaBatch::new(total, 1);
-        let mut offsets = Vec::with_capacity(group.len());
-        for (b, &i) in group.iter().enumerate() {
-            let seq = SCRATCH + b as i32;
+        let path = |i: usize| &tails[i][..tails[i].len() - 1];
+        let mut free: Vec<i32> = (0..MAX_BRANCHES as i32)
+            .rev()
+            .map(|b| SCRATCH + b)
+            .collect();
+        let mut groups: Vec<Group> = Vec::new();
+        for members in split_by_token(items, |i| path(i).first().copied()) {
+            let seq = free.pop()?;
             self.clear_seq(seq);
             self.ctx.copy_kv_cache_seq(MAIN, seq, None, None).ok()?;
-            offsets.push(batch.n_tokens());
-            for (k, &tok) in tails[i][..tails[i].len() - 1].iter().enumerate() {
-                batch
-                    .add(tok, i32::try_from(start + k).ok()?, &[seq], true)
-                    .ok()?;
-            }
+            groups.push(Group {
+                seq,
+                depth: 0,
+                members,
+            });
         }
-        if self.ctx.decode(&mut batch).is_err() {
-            self.reset();
-            return None;
-        }
-        for (&i, &offset) in group.iter().zip(&offsets) {
-            for (k, &tok) in tails[i][1..].iter().enumerate() {
-                let idx = offset + i32::try_from(k).ok()?;
-                scores[i] += log_prob(self.ctx.get_logits_ith(idx), tok)?;
+        while !groups.is_empty() {
+            let share = (MAX_OUTPUTS / groups.len()).max(1);
+            let runs: Vec<usize> = groups
+                .iter()
+                .map(|g| {
+                    let first = &path(g.members[0])[g.depth..];
+                    g.members[1..]
+                        .iter()
+                        .fold(first.len(), |n, &m| {
+                            n.min(common_prefix(first, &path(m)[g.depth..]))
+                        })
+                        .min(share)
+                })
+                .collect();
+            let mut batch = LlamaBatch::new(runs.iter().sum(), 1);
+            let mut offsets = Vec::with_capacity(groups.len());
+            for (g, &run) in groups.iter().zip(&runs) {
+                offsets.push(batch.n_tokens());
+                let toks = &path(g.members[0])[g.depth..g.depth + run];
+                for (k, &tok) in toks.iter().enumerate() {
+                    let pos = i32::try_from(start + g.depth + k).ok()?;
+                    batch.add(tok, pos, &[g.seq], true).ok()?;
+                }
             }
+            if self.ctx.decode(&mut batch).is_err() {
+                self.reset();
+                return None;
+            }
+            let mut next = Vec::new();
+            for ((g, &run), &offset) in groups.iter().zip(&runs).zip(&offsets) {
+                for k in 0..run {
+                    let logits = self.ctx.get_logits_ith(offset + i32::try_from(k).ok()?);
+                    let lse = log_sum_exp(logits);
+                    for &m in &g.members {
+                        scores[m] += log_prob_with(logits, lse, tails[m][g.depth + k + 1])?;
+                    }
+                }
+                let depth = g.depth + run;
+                let mut seq = Some(g.seq);
+                for members in split_by_token(&g.members, |i| path(i).get(depth).copied()) {
+                    let child = match seq.take() {
+                        Some(s) => s,
+                        None => {
+                            let s = free.pop()?;
+                            self.clear_seq(s);
+                            self.ctx.copy_kv_cache_seq(g.seq, s, None, None).ok()?;
+                            s
+                        }
+                    };
+                    next.push(Group {
+                        seq: child,
+                        depth,
+                        members,
+                    });
+                }
+                if let Some(s) = seq {
+                    self.clear_seq(s);
+                    free.push(s);
+                }
+            }
+            groups = next;
         }
         Some(())
     }
@@ -278,10 +347,11 @@ impl LanguageModel for LlamaModel {
             .iter()
             .map(|c| self.model.vocab().tokenize(c.as_bytes(), false, false))
             .collect();
+        let lse = log_sum_exp(&self.last_logits);
         let mut scores = Vec::with_capacity(tails.len());
         for tail in &tails {
             scores.push(match tail.first() {
-                Some(&first) => log_prob(&self.last_logits, first)?,
+                Some(&first) => log_prob_with(&self.last_logits, lse, first)?,
                 None => 0.0,
             });
         }
@@ -304,8 +374,8 @@ impl LanguageModel for LlamaModel {
             }
             let (group, tail_rest) = rest.split_at(take);
             rest = tail_rest;
-            let ok = self.score_group(start, group, &tails, &mut scores);
-            for b in 0..group.len() {
+            let ok = self.score_tree(start, group, &tails, &mut scores);
+            for b in 0..MAX_BRANCHES {
                 self.clear_seq(SCRATCH + b as i32);
             }
             ok?;
@@ -357,14 +427,18 @@ impl LanguageModel for LlamaModel {
             if stop() {
                 return None;
             }
-            let Some(tok) = argmax(&logits) else {
+            let Some((tok, lp)) = top(&logits) else {
                 break;
             };
             let vocab = self.model.vocab();
             if vocab.is_eog(tok) || vocab.is_control(tok) {
                 break;
             }
-            confidence += log_prob(&logits, tok).unwrap_or(f32::NEG_INFINITY);
+            confidence += if lp.is_finite() {
+                lp
+            } else {
+                f32::NEG_INFINITY
+            };
             let piece = vocab.token_to_piece(tok, false, None);
             if confidence < floor {
                 if piece.first().is_some_and(|b| b.is_ascii_alphanumeric()) {
@@ -408,6 +482,10 @@ impl Drop for LlamaModel {
 mod tests {
     use super::*;
 
+    fn log_prob(logits: &[f32], token: LlamaToken) -> Option<f32> {
+        log_prob_with(logits, log_sum_exp(logits), token)
+    }
+
     #[test]
     fn log_prob_is_a_normalized_log_softmax() {
         let logits = [1.0f32, 2.0, 3.0];
@@ -423,10 +501,12 @@ mod tests {
     }
 
     #[test]
-    fn argmax_skips_non_finite_logits() {
-        assert_eq!(argmax(&[0.0, f32::NAN, 1.0]), Some(LlamaToken(2)));
-        assert_eq!(argmax(&[f32::NAN]), None);
-        assert_eq!(argmax(&[]), None);
+    fn top_skips_nan_logits() {
+        let (tok, lp) = top(&[0.0, f32::NAN, 1.0]).unwrap();
+        assert_eq!(tok, LlamaToken(2));
+        assert!(lp < 0.0);
+        assert_eq!(top(&[f32::NAN]), None);
+        assert_eq!(top(&[]), None);
     }
 
     #[test]
@@ -487,6 +567,32 @@ mod tests {
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
         m.score(&format!("{ctx}今天"), &cands).unwrap();
         assert!(close(&m.score(ctx, &cands).unwrap(), &want));
+    }
+
+    #[test]
+    #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
+    fn shared_prefixes_score_like_separate_candidates() {
+        let ctx = "我們晚上";
+        let cands = strings(&[
+            "你吃過犯了嗎",
+            "你吃過飯了嗎",
+            "你吃過飯了嘛",
+            "妳吃過飯了嗎",
+            "你吃過",
+            "你吃過飯",
+            "去",
+        ]);
+        let mut m = real_model();
+        let together = m.score(ctx, &cands).unwrap();
+        let alone: Vec<f32> = cands
+            .iter()
+            .map(|c| m.score(ctx, std::slice::from_ref(c)).unwrap()[0])
+            .collect();
+        let near = together
+            .iter()
+            .zip(&alone)
+            .all(|(a, b)| (a - b).abs() < 0.25);
+        assert!(near, "{together:?} vs {alone:?}");
     }
 
     #[test]
