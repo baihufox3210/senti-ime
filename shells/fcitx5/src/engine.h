@@ -2,6 +2,8 @@
 
 #include "ime_client.h"
 
+#include <fcitx-config/configuration.h>
+#include <fcitx-config/option.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/handlertable.h>
 #include <fcitx/addoninstance.h>
@@ -18,6 +20,11 @@
 #include <unordered_map>
 #include <vector>
 
+FCITX_CONFIGURATION(SentiImeConfig,
+    fcitx::Option<bool> similarSounds{this, "SimilarSounds", "模糊音（ㄣ／ㄥ、ㄢ／ㄤ 等）", true};
+    fcitx::Option<bool> wrongTones{this, "WrongTones", "容許聲調打錯", true};
+    fcitx::Option<bool> typoFixing{this, "TypoFixing", "鍵盤鄰近鍵容錯（按到隔壁鍵時自動修正）", false};);
+
 class SentiImeEngine : public fcitx::InputMethodEngineV2 {
 public:
     explicit SentiImeEngine(fcitx::Instance *instance);
@@ -27,6 +34,10 @@ public:
     void deactivate(const fcitx::InputMethodEntry &entry, fcitx::InputContextEvent &event) override;
     void keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent &keyEvent) override;
     void reset(const fcitx::InputMethodEntry &entry, fcitx::InputContextEvent &event) override;
+
+    const fcitx::Configuration *getConfig() const override { return &config_; }
+    void setConfig(const fcitx::RawConfig &raw) override;
+    void reloadConfig() override;
 
     void selectCandidate(fcitx::InputContext *ic, int index);
 
@@ -42,6 +53,7 @@ private:
     static void onAction(void *user, const ImeAction *a);
 
     fcitx::Instance *instance_;
+    SentiImeConfig config_;
     ImeClient *client_;
     int watchedFd_ = -1;
     uint64_t nextId_ = 1;

@@ -46,7 +46,7 @@ impl Default for Costs {
             zh_syllable: 1.0,
             zh_common: 0.8,
             zh_typo: 2.5,
-            typo_fix: true,
+            typo_fix: false,
             zh_pending: 1.2,
             zh_unmapped: 50.0,
             en_dict_word: 0.9,
@@ -595,16 +595,20 @@ mod tests {
     }
 
     #[test]
-    fn invalid_syllables_before_a_tone_key_are_fixed() {
+    fn invalid_syllables_before_a_tone_key_are_fixed_when_typo_fixing_is_on() {
         let zh = MemLexicon::from_tsv("你\tㄋㄧˇ\t900\n好\tㄏㄠˇ\t800\n").unwrap();
         let en = EnglishLexicon::from_list("ps\n").unwrap();
+        let costs = Costs {
+            typo_fix: true,
+            ..Costs::default()
+        };
         let run = |k: &str| {
             texts(&segment(
                 &keys(k, LangHint::Auto),
                 &Dachen,
                 &zh,
                 &en,
-                &Costs::default(),
+                &costs,
             ))
         };
         assert_eq!(run("s3"), vec!["ㄋㄧˇ"]);
@@ -615,13 +619,10 @@ mod tests {
     }
 
     #[test]
-    fn typo_fixing_can_be_switched_off() {
+    fn typo_fixing_is_off_by_default() {
         let zh = MemLexicon::from_tsv("你\tㄋㄧˇ\t900\n好\tㄏㄠˇ\t800\n").unwrap();
         let en = EnglishLexicon::from_list("ps\n").unwrap();
-        let costs = Costs {
-            typo_fix: false,
-            ..Costs::default()
-        };
+        let costs = Costs::default();
         let run = |k: &str| {
             texts(&segment(
                 &keys(k, LangHint::Auto),

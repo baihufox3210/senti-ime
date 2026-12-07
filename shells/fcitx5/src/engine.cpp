@@ -2,6 +2,7 @@
 
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/keysym.h>
+#include <fcitx-utils/standardpaths.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
@@ -11,10 +12,14 @@
 #include <notifications_public.h>
 
 #include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <unistd.h>
 #include <utility>
 
 namespace {
 
+constexpr char kDaemonConfig[] = "senti-ime/config";
 constexpr int kPageSize = 9;
 constexpr int kMinCandidateColumns = 6;
 
@@ -36,6 +41,22 @@ std::string padToColumns(const std::string &s) {
     }
     return out;
 }
+
+std::string trim(const std::string &s) {
+    auto b = s.find_first_not_of(" \t\r");
+    if (b == std::string::npos) return {};
+    auto e = s.find_last_not_of(" \t\r");
+    return s.substr(b, e - b + 1);
+}
+
+std::optional<bool> parseSwitch(std::string v) {
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (v == "true" || v == "on" || v == "yes" || v == "1") return true;
+    if (v == "false" || v == "off" || v == "no" || v == "0") return false;
+    return std::nullopt;
+}
+
+const char *onOff(bool on) { return on ? "on" : "off"; }
 
 uint32_t namedKey(fcitx::KeySym s) {
     switch (s) {
@@ -124,6 +145,7 @@ private:
 
 SentiImeEngine::SentiImeEngine(fcitx::Instance *instance)
     : instance_(instance), client_(ime_client_new(nullptr)) {
+    reloadConfig();
     watchers_.emplace_back(instance_->watchEvent(
         fcitx::EventType::InputContextDestroyed, fcitx::EventWatcherPhase::Default,
         [this](fcitx::Event &e) {
@@ -146,6 +168,39 @@ SentiImeEngine::~SentiImeEngine() {
     watchers_.clear();
     ioEvent_.reset();
     ime_client_free(client_);
+}
+
+void SentiImeEngine::reloadConfig() {
+    for (auto *opt : {&config_.similarSounds, &config_.wrongTones, &config_.typoFixing}) {
+        opt->setValue(opt->defaultValue());
+    }
+    const auto &paths = fcitx::StandardPaths::global();
+    std::ifstream in(paths.userDirectory(fcitx::StandardPathsType::Config) / kDaemonConfig);
+    for (std::string line; std::getline(in, line);) {
+        line = line.substr(0, line.find('#'));
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto value = parseSwitch(trim(line.substr(eq + 1)));
+        if (!value) continue;
+        auto key = trim(line.substr(0, eq));
+        if (key == "similar_sounds") config_.similarSounds.setValue(*value);
+        else if (key == "wrong_tones") config_.wrongTones.setValue(*value);
+        else if (key == "typo_fixing") config_.typoFixing.setValue(*value);
+    }
+}
+
+void SentiImeEngine::setConfig(const fcitx::RawConfig &raw) {
+    config_.load(raw, true);
+    std::string text = std::string("similar_sounds = ") + onOff(*config_.similarSounds) +
+                       "\nwrong_tones = " + onOff(*config_.wrongTones) +
+                       "\ntypo_fixing = " + onOff(*config_.typoFixing) + "\n";
+    const auto &paths = fcitx::StandardPaths::global();
+    std::error_code ec;
+    std::filesystem::create_directories(
+        paths.userDirectory(fcitx::StandardPathsType::Config) / "senti-ime", ec);
+    paths.safeSave(fcitx::StandardPathsType::Config, kDaemonConfig, [&text](int fd) {
+        return ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+    });
 }
 
 void SentiImeEngine::notify(const std::string &text) {

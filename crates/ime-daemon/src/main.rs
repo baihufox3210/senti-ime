@@ -8,7 +8,8 @@ use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon}
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
 use ime_platform::{FileKeyStore, harden_process, paths, transport};
 use ime_predictor::{
-    LanguageModel, NullModel, Predictor, PredictorConfig, PredictorHandle, PredictorWorker,
+    LanguageModel, ModelSource, NullModel, Predictor, PredictorConfig, PredictorHandle,
+    PredictorWorker,
 };
 use ime_protocol::{
     Action, AdminReply, AdminReq, CtxId, Frame, MAX_WORDS, ShellMsg, WordInfo, caps, read_frame,
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
 const SAMPLE_EN: &str = include_str!("../../../data/en/words.sample.txt");
@@ -38,6 +39,7 @@ const BIGRAM_SCALE: f32 = 1.0;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_EVERY: u32 = 20;
 const MAX_CONNECTIONS: usize = 32;
+const LLM_IDLE_SECS: u64 = 300;
 const PRUNE_CHECK: Duration = Duration::from_secs(600);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +56,8 @@ const USAGE: &str = "\
                       預設在資料目錄找 models/model.gguf）
   --llm-threads N     語言模型使用的執行緒數
   --gpu-layers N      放到顯卡的模型層數（需 vulkan 功能，預設全部，0 為只用 CPU）
+  --llm-idle SECS     閒置多少秒後卸載語言模型以釋放記憶體，打字時自動重新載入
+                      （預設 300，0 為不卸載）
   --endpoint PATH     IPC 位址
   --no-llm            停用語言模型
   --no-history        停用輸入紀錄
@@ -70,13 +74,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Args {
     lexicon: Option<PathBuf>,
     english: Option<PathBuf>,
     model: Option<PathBuf>,
     llm_threads: Option<i32>,
     gpu_layers: Option<u32>,
+    llm_idle: Option<u64>,
     endpoint: Option<String>,
     no_llm: bool,
     no_history: bool,
@@ -107,6 +112,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
                 a.gpu_layers = Some(
                     v.parse()
                         .map_err(|_| format!("--gpu-layers 需要非負整數：{v}"))?,
+                );
+            }
+            "--llm-idle" => {
+                let v = value()?;
+                a.llm_idle = Some(
+                    v.parse()
+                        .map_err(|_| format!("--llm-idle 需要非負整數秒數：{v}"))?,
                 );
             }
             "--no-llm" => a.no_llm = true,
@@ -255,6 +267,25 @@ fn load_model(args: &Args) -> Box<dyn LanguageModel> {
     Box::new(NullModel)
 }
 
+struct Reloader(Args);
+
+impl ModelSource for Reloader {
+    fn load(&mut self) -> Option<Box<dyn LanguageModel>> {
+        log!("重新載入語言模型");
+        let model = load_model(&self.0);
+        (model.name() != NullModel.name()).then_some(model)
+    }
+
+    fn unloaded(&mut self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: malloc_trim 只把 glibc 空閒的 heap 還給系統，不影響仍在使用的記憶體。
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        log!("閒置中，已卸載語言模型");
+    }
+}
+
 fn bind(endpoint: &str) -> io::Result<transport::Listener> {
     if transport::connect(endpoint).is_ok() {
         return Err(io::Error::new(
@@ -279,11 +310,83 @@ struct Shared {
     predictor: PredictorHandle,
     history: Option<Sender<HistoryMsg>>,
     notices: Mutex<Vec<String>>,
+    config: Option<ConfigWatch>,
+}
+
+struct ConfigWatch {
+    path: PathBuf,
+    base: MemLexicon,
+    state: Mutex<(config::Settings, Option<SystemTime>)>,
+}
+
+impl ConfigWatch {
+    fn new(path: PathBuf, base: MemLexicon) -> (Self, config::Settings, Vec<String>) {
+        let stamp = modified(&path);
+        let (settings, problems) = config::load(&path);
+        let watch = ConfigWatch {
+            path,
+            base,
+            state: Mutex::new((settings, stamp)),
+        };
+        (watch, settings, problems)
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn exact_matching(base: &MemLexicon, s: &config::Settings) -> MemLexicon {
+    base.with_exact_matching(!s.similar_sounds, !s.wrong_tones)
+}
+
+fn reload_settings(shared: &Shared) {
+    let Some(watch) = &shared.config else {
+        return;
+    };
+    let stamp = modified(&watch.path);
+    let mut state = lock(&watch.state);
+    if state.1 == stamp {
+        return;
+    }
+    state.1 = stamp;
+    let (new, problems) = config::load(&watch.path);
+    for p in &problems {
+        log!("設定檔：{p}");
+    }
+    if new == state.0 {
+        return;
+    }
+    let old = std::mem::replace(&mut state.0, new);
+    drop(state);
+    log!(
+        "套用新設定：模糊音 {}、聲調容錯 {}、鍵盤鄰近鍵容錯 {}",
+        on_off(new.similar_sounds),
+        on_off(new.wrong_tones),
+        on_off(new.typo_fixing)
+    );
+    if old.typo_fixing != new.typo_fixing {
+        lock(&shared.engine).set_typo_fix(new.typo_fixing);
+    }
+    if (old.similar_sounds, old.wrong_tones) != (new.similar_sounds, new.wrong_tones) {
+        let queued = shared
+            .history
+            .as_ref()
+            .is_some_and(|tx| tx.send(HistoryMsg::Refresh).is_ok());
+        if !queued {
+            lock(&shared.engine).set_lexicon(Arc::new(exact_matching(&watch.base, &new)));
+        }
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "開" } else { "關" }
 }
 
 enum HistoryMsg {
     Effect(Effect),
     Admin(AdminReq, Sender<AdminReply>),
+    Refresh,
 }
 
 fn normalize_word(base: &MemLexicon, zhuyin: &str, text: &str) -> Result<(String, String), String> {
@@ -466,6 +569,9 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
                 .entry(external)
                 .or_insert_with(|| shared.next_ctx.fetch_add(1, Ordering::Relaxed));
             *msg.ctx_mut() = ctx;
+            if matches!(msg, ShellMsg::FocusIn { .. }) {
+                reload_settings(shared);
+            }
             match msg {
                 ShellMsg::Destroy { .. } => {
                     ids.remove(&external);
@@ -536,7 +642,10 @@ fn apply_result(shared: &Shared, res: LlmResult) {
 }
 
 fn refresh(shared: &Shared, base: &MemLexicon, rec: &mut Recorder) {
-    let lex = boosted(base, rec);
+    let lex = match &shared.config {
+        Some(watch) => boosted(&exact_matching(base, &lock(&watch.state).0), rec),
+        None => boosted(base, rec),
+    };
     lock(&shared.engine).set_lexicon(Arc::new(lex));
 }
 
@@ -562,6 +671,10 @@ fn history_worker(
                     refresh(shared, &base, &mut rec);
                 }
                 reply.send(resp).ok();
+            }
+            Ok(HistoryMsg::Refresh) => {
+                since_refresh = 0;
+                refresh(shared, &base, &mut rec);
             }
             Ok(HistoryMsg::Effect(eff)) => {
                 let Some((ev, record)) = to_event(eff) else {
@@ -613,13 +726,13 @@ fn run(args: Args) -> io::Result<()> {
         Arc::new(EnglishLexicon::from_list(&english_src).map_err(|e| invalid("英文字表", e))?);
     let (lexicon_src, sample_lexicon) =
         load_text(args.lexicon.as_deref(), "lexicon.tsv", SAMPLE_LEX)?;
-    let (settings, problems) = config::load(&paths::config_dir().join(CONFIG_FILE));
+    let lexicon = MemLexicon::from_tsv(&lexicon_src).map_err(|e| invalid("中文詞庫", e))?;
+    let (watch, settings, problems) =
+        ConfigWatch::new(paths::config_dir().join(CONFIG_FILE), lexicon.clone());
     for p in &problems {
         log!("設定檔：{p}");
     }
-    let base = MemLexicon::from_tsv(&lexicon_src)
-        .map_err(|e| invalid("中文詞庫", e))?
-        .with_exact_matching(!settings.similar_sounds, !settings.wrong_tones);
+    let base = exact_matching(&lexicon, &settings);
 
     let mut notices = Vec::new();
     if sample_lexicon || sample_english {
@@ -645,8 +758,15 @@ fn run(args: Args) -> io::Result<()> {
     };
     log!("詞庫 {} 筆，語言模型：{}", base.len(), model.name());
 
+    let uses_llm = cfg.enable_llm;
     let engine = Engine::new(Box::new(Dachen), Arc::new(base.clone()), english, cfg);
-    let worker = PredictorWorker::spawn(Predictor::new(model, PredictorConfig::default()));
+    let idle = Duration::from_secs(args.llm_idle.unwrap_or(LLM_IDLE_SECS));
+    let predictor = Predictor::new(model, PredictorConfig::default());
+    let worker = if uses_llm && !idle.is_zero() {
+        PredictorWorker::spawn_unloading(predictor, idle, Box::new(Reloader(args.clone())))
+    } else {
+        PredictorWorker::spawn(predictor)
+    };
     let (history_tx, history_rx) = if args.no_history {
         log!("已停用輸入紀錄");
         (None, None)
@@ -661,6 +781,7 @@ fn run(args: Args) -> io::Result<()> {
         predictor: worker.handle(),
         history: history_tx,
         notices: Mutex::new(notices),
+        config: Some(watch),
     });
 
     {
@@ -760,6 +881,8 @@ mod tests {
             "4",
             "--gpu-layers",
             "0",
+            "--llm-idle",
+            "60",
             "--no-history",
         ])
         .unwrap()
@@ -768,6 +891,7 @@ mod tests {
         assert_eq!(a.model, Some("m.gguf".into()));
         assert_eq!(a.llm_threads, Some(4));
         assert_eq!(a.gpu_layers, Some(0));
+        assert_eq!(a.llm_idle, Some(60));
         assert!(a.no_history && !a.no_llm);
         assert_eq!(args(&["--help"]), Ok(None));
     }
@@ -778,6 +902,7 @@ mod tests {
         assert!(args(&["--llm-threads", "0"]).is_err());
         assert!(args(&["--llm-threads", "x"]).is_err());
         assert!(args(&["--gpu-layers", "-1"]).is_err());
+        assert!(args(&["--llm-idle", "x"]).is_err());
         assert!(args(&["--bogus"]).unwrap_err().contains("未知參數"));
         assert!(args(&["--key-store", "file"]).is_err());
     }
@@ -846,6 +971,7 @@ mod tests {
             predictor: worker.handle(),
             history: None,
             notices: Mutex::new(Vec::new()),
+            config: None,
         });
         (shared, worker)
     }
@@ -1382,6 +1508,55 @@ mod tests {
     }
 
     #[test]
+    fn settings_are_reapplied_when_the_config_file_changes() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("config");
+        let lexicon = MemLexicon::from_tsv(SAMPLE_LEX).unwrap();
+        let (watch, settings, _) = ConfigWatch::new(path.clone(), lexicon.clone());
+        assert!(!settings.typo_fixing);
+        let (worker_shared, _worker) = shared();
+        let shared = Shared {
+            engine: Mutex::new(Engine::new(
+                Box::new(Dachen),
+                Arc::new(exact_matching(&lexicon, &settings)),
+                english(),
+                EngineConfig::default(),
+            )),
+            routes: Mutex::new(HashMap::new()),
+            next_ctx: AtomicU64::new(1),
+            predictor: worker_shared.predictor.clone(),
+            history: None,
+            notices: Mutex::new(Vec::new()),
+            config: Some(watch),
+        };
+        lock(&shared.engine).handle(ShellMsg::FocusIn {
+            ctx: 1,
+            program: "kate".into(),
+            caps: 0,
+        });
+        assert_eq!(type_and_clear(&shared, 1, "s3"), "s3");
+
+        let write = |text: &str, secs: u64| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        write("typo_fixing = on\n", 1);
+        reload_settings(&shared);
+        assert_eq!(type_and_clear(&shared, 1, "s3"), "你");
+
+        write("typo_fixing = off\nwrong_tones = off\n", 2);
+        reload_settings(&shared);
+        assert_eq!(type_and_clear(&shared, 1, "s3"), "s3");
+        assert!(!lock(&shared.config.as_ref().unwrap().state).0.wrong_tones);
+    }
+
+    #[test]
     fn admin_requests_reach_the_worker_over_a_connection() {
         let (shared, _worker) = shared();
         let dir = TempDir::new();
@@ -1400,6 +1575,7 @@ mod tests {
             predictor: shared.predictor.clone(),
             history: Some(tx.clone()),
             notices: Mutex::new(Vec::new()),
+            config: None,
         });
         let (mut client, handle) = spawn_client(&shared);
         write_frame(

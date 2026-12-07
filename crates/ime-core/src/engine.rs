@@ -606,6 +606,10 @@ impl Engine {
         }
     }
 
+    pub fn set_typo_fix(&mut self, on: bool) {
+        self.cfg.costs.typo_fix = on;
+    }
+
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
     }

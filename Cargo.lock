@@ -307,6 +307,7 @@ dependencies = [
  "ime-platform",
  "ime-predictor",
  "ime-protocol",
+ "libc",
 ]
 
 [[package]]

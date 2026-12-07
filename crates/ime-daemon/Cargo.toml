@@ -15,6 +15,9 @@ ime-predictor.workspace = true
 ime-history.workspace = true
 ime-platform.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc.workspace = true
+
 [features]
 llama = ["ime-predictor/llama"]
 vulkan = ["llama", "ime-predictor/vulkan"]

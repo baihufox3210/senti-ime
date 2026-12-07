@@ -12,7 +12,7 @@ impl Default for Settings {
         Settings {
             similar_sounds: true,
             wrong_tones: true,
-            typo_fixing: true,
+            typo_fixing: false,
         }
     }
 }
@@ -69,22 +69,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn everything_is_on_by_default() {
-        assert_eq!(parse("").0, Settings::default());
-        assert!(Settings::default().similar_sounds);
+    fn sound_fixes_are_on_and_typo_fixing_is_off_by_default() {
+        let d = Settings::default();
+        assert_eq!(parse("").0, d);
+        assert!(d.similar_sounds && d.wrong_tones && !d.typo_fixing);
     }
 
     #[test]
-    fn each_switch_can_be_turned_off() {
+    fn each_switch_can_be_flipped() {
         let (s, problems) =
-            parse("similar_sounds = off\nwrong_tones=false\n# 註解\ntypo_fixing = 0 # 行尾註解\n");
+            parse("similar_sounds = off\nwrong_tones=false\n# 註解\ntypo_fixing = 1 # 行尾註解\n");
         assert!(problems.is_empty());
         assert_eq!(
             s,
             Settings {
                 similar_sounds: false,
                 wrong_tones: false,
-                typo_fixing: false,
+                typo_fixing: true,
             }
         );
     }

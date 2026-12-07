@@ -116,6 +116,7 @@ Daemon options (`senti-ime-daemon --help`):
 | `--model FILE` | GGUF language model (or the environment variable `IME_LLAMA_MODEL`) |
 | `--llm-threads N` | Threads used by the language model |
 | `--gpu-layers N` | Model layers placed on the GPU (Vulkan builds; all by default, `0` for CPU only). Without a usable GPU the model runs on the CPU |
+| `--llm-idle SECS` | Unload the language model after this many idle seconds to free memory; it reloads in the background when typing resumes (default `300`, `0` keeps it loaded) |
 | `--no-llm` | Disable the language model |
 | `--no-history` | Disable input history |
 
@@ -123,15 +124,15 @@ To change the systemd service arguments, run `systemctl --user edit senti-ime-da
 
 ### Settings file
 
-`~/.config/senti-ime/config` (optional, restart the daemon after editing) turns the typo tolerance on or off. Every switch is `on` by default:
+The typo tolerance switches can be changed in the fcitx5 configuration tool (Senti 注音 → Configure), which writes `~/.config/senti-ime/config`. The file can also be edited by hand:
 
 ```
 similar_sounds = on   # ㄓ/ㄗ, ㄣ/ㄥ … (data/zh/fuzzy.txt)
 wrong_tones = on      # accept a syllable typed with the wrong tone
-typo_fixing = on      # adjacent-key slips and one extra or missing key
+typo_fixing = off     # adjacent-key slips and one extra or missing key
 ```
 
-Lines starting with `#` are comments. A line the daemon cannot understand is ignored and reported in a notification.
+The values above are the defaults. The daemon notices a changed file the next time a text field gets focus, so no restart is needed. Lines starting with `#` are comments (saving from the configuration tool rewrites the file without them). A line the daemon cannot understand is ignored and reported in a notification.
 
 ### Notifications
 
