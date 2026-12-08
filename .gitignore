@@ -33,3 +33,5 @@ Thumbs.db
 /dist/arch/*.txt
 
 /eval/lm/results/
+/eval/bench/results/
+/eval/bench/corpora/chat.txt
