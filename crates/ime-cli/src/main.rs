@@ -282,10 +282,15 @@ fn load_model() -> CliResult<ime_predictor::llama::LlamaModel> {
 #[cfg(feature = "llama")]
 fn load_predictor() -> CliResult<ime_predictor::Predictor> {
     use ime_predictor::{Predictor, PredictorConfig};
-    Ok(Predictor::new(
-        Box::new(load_model()?),
-        PredictorConfig::default(),
-    ))
+    let mut cfg = PredictorConfig::default();
+    if let Some(m) = std::env::var("IME_SWITCH_MARGIN")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        cfg.switch_margin = m;
+        cfg.min_switch_margin = m;
+    }
+    Ok(Predictor::new(Box::new(load_model()?), cfg))
 }
 
 fn text(segs: &[Segment]) -> String {
