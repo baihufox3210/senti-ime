@@ -1193,6 +1193,12 @@ impl Engine {
         }
     }
 
+    // A ghost is a Chinese continuation; after a stray Latin letter the model only
+    // completes the letter, so it is not requested.
+    fn is_han(c: char) -> bool {
+        matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+    }
+
     fn make_job(
         ctx: CtxId,
         s: &mut CtxState,
@@ -1303,7 +1309,9 @@ impl Engine {
             context: s.context.text().to_string(),
             candidates,
             costs,
-            want_prediction: s.at_end() && !s.segments.last().is_some_and(|g| g.pending),
+            want_prediction: s.at_end()
+                && s.text().chars().last().is_some_and(Self::is_han)
+                && !s.segments.last().is_some_and(|g| g.pending),
         }
     }
 
@@ -1994,8 +2002,7 @@ mod tests {
         assert!(e.apply_llm(res).is_none());
 
         named(&mut e, NamedKey::End);
-        named(&mut e, NamedKey::Backspace);
-        type_str(&mut e, "3");
+        type_str(&mut e, "cl3");
         assert!(last_job(&mut e).want_prediction);
     }
 
@@ -2018,6 +2025,14 @@ mod tests {
         assert!(e.apply_llm(ghost).is_some());
         assert_eq!(e.composition(CTX), "妳");
         assert_eq!(e.ctxs[&CTX].ghost.as_deref(), Some("好"));
+    }
+
+    #[test]
+    fn ghost_not_requested_after_latin_text() {
+        let mut e = engine();
+        type_str(&mut e, "su3");
+        type_str(&mut e, "Ab");
+        assert!(!last_job(&mut e).want_prediction);
     }
 
     #[test]
