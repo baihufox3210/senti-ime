@@ -170,7 +170,11 @@ impl Typist {
     }
 
     #[cfg(feature = "llama")]
-    fn type_steps(&mut self, keys: &str, context: &str) -> Vec<(char, String, Vec<String>, Option<usize>)> {
+    fn type_steps(
+        &mut self,
+        keys: &str,
+        context: &str,
+    ) -> Vec<(char, String, Vec<String>, Option<usize>, Option<String>)> {
         self.ctx += 1;
         let ctx = self.ctx;
         self.engine.handle(ShellMsg::FocusIn {
@@ -209,7 +213,13 @@ impl Typist {
                 }
                 _ => (Vec::new(), None),
             };
-            steps.push((c, self.engine.composition(ctx), cands, best));
+            steps.push((
+                c,
+                self.engine.composition(ctx),
+                cands,
+                best,
+                self.engine.ghost(ctx),
+            ));
         }
         self.engine.handle(ShellMsg::Destroy { ctx });
         steps
@@ -402,8 +412,12 @@ fn type_sim(ime: &Ime) -> CliResult<ExitCode> {
         let context = f.next().unwrap_or("");
         let steps = typist.type_steps(keys, context);
         writeln!(out, "{keys:?} 前文={context:?}")?;
-        for (k, comp, cands, best) in steps {
-            writeln!(out, "  +{k:?} → {comp}   LLM候選={cands:?} 選={best:?}")?;
+        for (k, comp, cands, best, ghost) in steps {
+            let ghost = ghost.map_or(String::new(), |g| format!("   幽靈={g:?}"));
+            writeln!(
+                out,
+                "  +{k:?} → {comp}   LLM候選={cands:?} 選={best:?}{ghost}"
+            )?;
         }
     }
     out.flush()?;

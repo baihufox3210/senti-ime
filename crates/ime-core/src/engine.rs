@@ -622,6 +622,10 @@ impl Engine {
         self.ctxs.get(&ctx).map(|s| s.text()).unwrap_or_default()
     }
 
+    pub fn ghost(&self, ctx: CtxId) -> Option<String> {
+        self.ctxs.get(&ctx).and_then(|s| s.ghost.clone())
+    }
+
     fn state_mut(&mut self, ctx: CtxId) -> &mut CtxState {
         if !self.ctxs.contains_key(&ctx) && self.ctxs.len() >= self.cfg.max_contexts.max(1) {
             let oldest = self
