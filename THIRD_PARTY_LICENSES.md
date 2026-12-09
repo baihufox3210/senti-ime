@@ -11,6 +11,7 @@ Last reviewed: 2026-12-05.
 | [libchewing-data](https://github.com/chewing/libchewing-data) lexicon | LGPL-2.1-or-later | Data file `lexicon.tsv`, downloaded at install time | Keep the notice; the file stays replaceable by the user |
 | [FrequencyWords](https://github.com/hermitdave/FrequencyWords) word list | CC-BY-SA-4.0 | Data file `english.txt`, downloaded at install time | Credit the authors and keep the converted list under CC-BY-SA-4.0 |
 | [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) model | Apache-2.0 | Data file `model.gguf`, downloaded at install time | Keep the license and notices |
+| Corpus word-pair table | Statistics derived from ODC-By and generated text, see below | Data file `bigram.tsv`, packaged with the PKGBUILD | Credit the sources below |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | Statically linked into the daemon (`llama` feature) | Include the MIT notice |
 | Rust crates (151) | Permissive, see below | Statically linked into every binary | Include each crate's notice |
 | Qt 6 | LGPL-3.0 or commercial | Dynamically linked by `senti-ime-manager` | Link dynamically; allow relinking |
@@ -34,6 +35,13 @@ Nothing in the first three rows is compiled into a binary. The program reads the
 - **License**: CC-BY-SA-4.0 for the content, MIT for the repository's code. Copyright (c) Hermit Dave.
 - **Origin of the data**: word counts from OpenSubtitles via OPUS. Downstream projects credit OpenSubtitles as well, so this file does the same.
 - **Conversion**: `scripts/convert_english.py` produces `english.txt`. Because CC-BY-SA is a share-alike license, the converted list must stay under CC-BY-SA-4.0.
+
+### Corpus word pairs
+
+- **File**: `bigram.tsv`, about 1.6 million word pairs with a log-ratio bonus, packaged as `/usr/share/senti-ime/bigram.tsv`. The PKGBUILD pins it by SHA-256.
+- **What it contains**: only counts-derived numbers for pairs of lexicon words. It holds no sentences and no text from the corpus beyond the two words of each pair.
+- **Built from**: native Traditional Chinese web text (the zh-TW C4 corpus, ODC-By 1.0, which asks for attribution) and chat-style text written by Qwen models (Apache-2.0) and by Claude. Taiwan-Text-Excellence-2B is deliberately left out because it forbids commercial use.
+- **Not reproducible from this repository**: the corpus is several gigabytes and lives outside it, so the file is kept in `dist/arch/` as a pinned source and is not committed.
 
 ### Language model
 
