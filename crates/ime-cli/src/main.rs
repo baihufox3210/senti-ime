@@ -42,6 +42,7 @@ const USAGE: &str = "\
 環境變數：
   IME_LEXICON      中文詞庫路徑，未設定時使用內建範例
   IME_ENGLISH      英文字表路徑，未設定時使用內建範例
+  IME_BIGRAM       語料詞 bigram 加分檔（前詞<TAB>後詞<TAB>加分），未設定時不使用
   IME_LLAMA_MODEL  --llm 使用的 GGUF 模型";
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -64,8 +65,15 @@ struct Ime {
 
 impl Ime {
     fn load() -> CliResult<Self> {
-        let lex = MemLexicon::from_tsv(&load("IME_LEXICON", SAMPLE_LEX)?)
+        let mut lex = MemLexicon::from_tsv(&load("IME_LEXICON", SAMPLE_LEX)?)
             .map_err(|e| format!("中文詞庫格式錯誤：{e}"))?;
+        if let Some(path) = std::env::var_os("IME_BIGRAM") {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("讀取 {} 失敗：{e}", path.to_string_lossy()))?;
+            lex = lex
+                .with_corpus_bigrams_tsv(&text)
+                .map_err(|e| format!("語料 bigram 格式錯誤：{e}"))?;
+        }
         let en = EnglishLexicon::from_list(&load("IME_ENGLISH", SAMPLE_EN)?)
             .map_err(|e| format!("英文字表格式錯誤：{e}"))?;
         Ok(Ime {
@@ -124,6 +132,87 @@ impl Typist {
             predictor: if llm { Some(load_predictor()?) } else { None },
             ctx: 0,
         })
+    }
+
+    fn job(&mut self, keys: &str, context: &str) -> (String, Option<ime_core::llm::LlmJob>) {
+        self.ctx += 1;
+        let ctx = self.ctx;
+        self.engine.handle(ShellMsg::FocusIn {
+            ctx,
+            program: "ime-cli".into(),
+            caps: 0,
+        });
+        if !context.is_empty() {
+            self.engine.handle(ShellMsg::Surrounding {
+                ctx,
+                text: context.into(),
+                cursor: u32::try_from(context.len()).unwrap_or(u32::MAX),
+            });
+        }
+        for c in keys.chars() {
+            self.engine.handle(ShellMsg::Key {
+                ctx,
+                key: KeyEvent::char(c),
+            });
+        }
+        let job = self
+            .engine
+            .take_effects()
+            .into_iter()
+            .rev()
+            .find_map(|f| match f {
+                Effect::Llm(job) if job.ctx == ctx => Some(job),
+                _ => None,
+            });
+        let out = self.engine.composition(ctx);
+        self.engine.handle(ShellMsg::Destroy { ctx });
+        (out, job)
+    }
+
+    #[cfg(feature = "llama")]
+    fn type_steps(&mut self, keys: &str, context: &str) -> Vec<(char, String, Vec<String>, Option<usize>)> {
+        self.ctx += 1;
+        let ctx = self.ctx;
+        self.engine.handle(ShellMsg::FocusIn {
+            ctx,
+            program: "ime-cli".into(),
+            caps: 0,
+        });
+        if !context.is_empty() {
+            self.engine.handle(ShellMsg::Surrounding {
+                ctx,
+                text: context.into(),
+                cursor: u32::try_from(context.len()).unwrap_or(u32::MAX),
+            });
+        }
+        let mut steps = Vec::new();
+        for c in keys.chars() {
+            self.engine.handle(ShellMsg::Key {
+                ctx,
+                key: KeyEvent::char(c),
+            });
+            let job = self
+                .engine
+                .take_effects()
+                .into_iter()
+                .rev()
+                .find_map(|f| match f {
+                    Effect::Llm(job) if job.ctx == ctx => Some(job),
+                    _ => None,
+                });
+            let (cands, best) = match (job, self.predictor.as_mut()) {
+                (Some(job), Some(p)) => {
+                    let res = p.run(&job);
+                    let best = res.best;
+                    self.engine.apply_llm(res);
+                    (job.candidates.clone(), best)
+                }
+                _ => (Vec::new(), None),
+            };
+            steps.push((c, self.engine.composition(ctx), cands, best));
+        }
+        self.engine.handle(ShellMsg::Destroy { ctx });
+        steps
     }
 
     fn convert(&mut self, keys: &str, context: &str) -> String {
@@ -247,6 +336,74 @@ fn nbest(ime: &Ime, k: usize, args: &[String]) -> CliResult<ExitCode> {
                 text(sent),
                 words.join(" | ")
             )?;
+        }
+    }
+    out.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// stdin: keys<TAB>context ; stdout: one JSON per line with the LLM job candidates and costs
+/// (candidates[0] is the engine default). Used to build senti-ime v3 training/eval data.
+fn jobs(ime: &Ime) -> CliResult<ExitCode> {
+    // enable_llm = true so the engine emits LLM jobs; built without the llama feature, no model is loaded.
+    let mut typist = Typist::new(ime, true)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        let mut f = line.split('\t');
+        let keys = f.next().unwrap_or("");
+        let context = f.next().unwrap_or("");
+        let (default, job) = typist.job(keys, context);
+        let (cands, costs) = match job {
+            Some(j) => (j.candidates.clone(), j.costs.clone()),
+            None => (vec![default.clone()], vec![None]),
+        };
+        let cands: Vec<String> = cands.iter().map(|c| json_str(c)).collect();
+        let costs: Vec<String> = costs
+            .iter()
+            .map(|c| c.map_or("null".to_string(), |v| format!("{v:.4}")))
+            .collect();
+        writeln!(
+            out,
+            "{{\"default\":{},\"candidates\":[{}],\"costs\":[{}]}}",
+            json_str(&default),
+            cands.join(","),
+            costs.join(",")
+        )?;
+    }
+    out.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// stdin: keys<TAB>context. Types key by key; after every key the pending LLM job (if any) is run
+/// with the model and applied, as the daemon does. Prints the composition after each key.
+#[cfg(feature = "llama")]
+fn type_sim(ime: &Ime) -> CliResult<ExitCode> {
+    let mut typist = Typist::new(ime, true)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        let mut f = line.split('\t');
+        let keys = f.next().unwrap_or("");
+        let context = f.next().unwrap_or("");
+        let steps = typist.type_steps(keys, context);
+        writeln!(out, "{keys:?} 前文={context:?}")?;
+        for (k, comp, cands, best) in steps {
+            writeln!(out, "  +{k:?} → {comp}   LLM候選={cands:?} 選={best:?}")?;
         }
     }
     out.flush()?;
@@ -504,7 +661,7 @@ fn bench_lm(ime: &Ime, args: &[String]) -> CliResult<ExitCode> {
     if sentences.is_empty() {
         return Err("沒有可用的句子".into());
     }
-    let exact = ime.lex.with_exact_matching(true, true);
+    let exact = ime.lex.with_exact_tones(true);
     let readings = exact.word_readings();
     let mut model = load_model()?;
 
@@ -597,6 +754,9 @@ fn run() -> CliResult<ExitCode> {
                 .ok_or("nbest 需要正整數 k，例如：ime-cli nbest 5 su3cl3")?;
             nbest(&Ime::load()?, k, &rest[1..])
         }
+        "jobs" => jobs(&Ime::load()?),
+        #[cfg(feature = "llama")]
+        "type" => type_sim(&Ime::load()?),
         "eval" => match rest {
             [path] => eval(&Ime::load()?, path, false),
             [flag, path] if flag == "--llm" => eval(&Ime::load()?, path, true),

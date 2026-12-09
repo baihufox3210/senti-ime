@@ -196,7 +196,7 @@ SentiImeEngine::~SentiImeEngine() {
 }
 
 void SentiImeEngine::reloadConfig() {
-    for (auto *opt : {&config_.similarSounds, &config_.wrongTones, &config_.typoFixing}) {
+    for (auto *opt : {&config_.wrongTones, &config_.typoFixing}) {
         opt->setValue(opt->defaultValue());
     }
     std::ifstream in(daemonConfigPath());
@@ -207,16 +207,14 @@ void SentiImeEngine::reloadConfig() {
         auto value = parseSwitch(trim(line.substr(eq + 1)));
         if (!value) continue;
         auto key = trim(line.substr(0, eq));
-        if (key == "similar_sounds") config_.similarSounds.setValue(*value);
-        else if (key == "wrong_tones") config_.wrongTones.setValue(*value);
+        if (key == "wrong_tones") config_.wrongTones.setValue(*value);
         else if (key == "typo_fixing") config_.typoFixing.setValue(*value);
     }
 }
 
 void SentiImeEngine::setConfig(const fcitx::RawConfig &raw) {
     config_.load(raw, true);
-    std::string text = std::string("similar_sounds = ") + onOff(*config_.similarSounds) +
-                       "\nwrong_tones = " + onOff(*config_.wrongTones) +
+    std::string text = std::string("wrong_tones = ") + onOff(*config_.wrongTones) +
                        "\ntypo_fixing = " + onOff(*config_.typoFixing) + "\n";
     saveAtomically(daemonConfigPath(), text);
 }

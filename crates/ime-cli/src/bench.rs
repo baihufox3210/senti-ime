@@ -105,7 +105,7 @@ mod tests {
             "在\tㄗㄞˋ\t90\n再\tㄗㄞˋ\t80\n載\tㄗㄞˋ\t5\n家\tㄐㄧㄚ\t50\n加\tㄐㄧㄚ\t40\n我\tㄨㄛˇ\t90\n",
         )
         .unwrap()
-        .with_exact_matching(true, true)
+        .with_exact_tones(true)
     }
 
     #[test]

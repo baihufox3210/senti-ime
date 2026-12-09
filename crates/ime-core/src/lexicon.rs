@@ -2,14 +2,12 @@ use crate::syllable::{Syllable, Tone};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const PENDING_PENALTY: f32 = 0.3;
 const FUZZY_TONE_PENALTY: f32 = 6.0;
 const NEUTRAL_TONE_PENALTY: f32 = 2.0;
-const FUZZY_SOUND_PENALTY: f32 = 5.0;
 const USER_WORD_FREQ: f64 = 1000.0;
-const FUZZY: &str = include_str!("../../../data/zh/fuzzy.txt");
 const COMMON_CHAR_FREQ: f64 = 100.0;
 const CHAR_PRIOR_WEIGHT: f32 = 0.05;
 const CHAR_PRIOR_CAP: f32 = 4.0;
@@ -37,47 +35,6 @@ impl fmt::Display for LexiconError {
 impl std::error::Error for LexiconError {}
 
 type Syllables = Box<[Syllable]>;
-
-fn fuzzy_pairs() -> &'static HashMap<char, Vec<char>> {
-    static CELL: OnceLock<HashMap<char, Vec<char>>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let mut pairs: HashMap<char, Vec<char>> = HashMap::new();
-        for line in FUZZY
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        {
-            let mut cols = line.split('\t').filter_map(|c| c.chars().next());
-            if let (Some(a), Some(b)) = (cols.next(), cols.next()) {
-                pairs.entry(a).or_default().push(b);
-                pairs.entry(b).or_default().push(a);
-            }
-        }
-        pairs
-    })
-}
-
-fn sound_alternatives(key: &[Syllable]) -> Vec<Syllables> {
-    let pairs = fuzzy_pairs();
-    let alts = |c: Option<char>| c.and_then(|c| pairs.get(&c)).into_iter().flatten().copied();
-    let mut out = Vec::new();
-    for (i, s) in key.iter().enumerate() {
-        let swapped = alts(s.initial)
-            .map(|a| Syllable {
-                initial: Some(a),
-                ..*s
-            })
-            .chain(alts(s.rime).map(|a| Syllable {
-                rime: Some(a),
-                ..*s
-            }));
-        for alt in swapped {
-            let mut v = key.to_vec();
-            v[i] = alt;
-            out.push(v.into_boxed_slice());
-        }
-    }
-    out
-}
 
 fn char_participation(
     counts: &HashMap<(Box<[Syllable]>, String), f64>,
@@ -215,15 +172,78 @@ pub fn bigram_before(lex: &dyn Lexicon, prev: &str, after: &str) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// Read-only word-pair table, compact enough for millions of pairs: words are interned once and
+/// each pair is a sorted `(prev id, next id)` key with an f32 bonus (12 bytes per pair, versus
+/// roughly 100 for nested string maps).
+#[derive(Debug, Default)]
+pub struct PairTable {
+    ids: HashMap<Box<str>, u32>,
+    keys: Vec<u64>,
+    bonus: Vec<f32>,
+}
+
+impl PairTable {
+    pub fn from_tsv(text: &str) -> Result<Self, String> {
+        let mut ids: HashMap<Box<str>, u32> = HashMap::new();
+        let mut rows: Vec<(u64, f32)> = Vec::new();
+        let mut id = |w: &str, ids: &mut HashMap<Box<str>, u32>| {
+            let n = ids.len() as u32;
+            *ids.entry(w.into()).or_insert(n)
+        };
+        for (i, line) in text.lines().enumerate() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let (Some(prev), Some(next), Some(w)) = (cols.next(), cols.next(), cols.next()) else {
+                return Err(format!("bigram 第 {} 行欄位不足", i + 1));
+            };
+            let w: f32 = w
+                .trim()
+                .parse()
+                .map_err(|_| format!("bigram 第 {} 行加分不是數字", i + 1))?;
+            let key = (u64::from(id(prev, &mut ids)) << 32) | u64::from(id(next, &mut ids));
+            rows.push((key, w));
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        rows.dedup_by_key(|r| r.0);
+        ids.shrink_to_fit();
+        Ok(PairTable {
+            ids,
+            keys: rows.iter().map(|r| r.0).collect(),
+            bonus: rows.iter().map(|r| r.1).collect(),
+        })
+    }
+
+    pub fn get(&self, prev: &str, next: &str) -> f32 {
+        let (Some(&a), Some(&b)) = (self.ids.get(prev), self.ids.get(next)) else {
+            return 0.0;
+        };
+        let key = (u64::from(a) << 32) | u64::from(b);
+        self.keys
+            .binary_search(&key)
+            .map_or(0.0, |i| self.bonus[i])
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MemLexicon {
     index: Arc<Index>,
     common: Arc<HashSet<Syllable>>,
     boost: HashMap<String, f32>,
+    weights: Arc<HashMap<String, f32>>,
     bigrams: Arc<HashMap<String, HashMap<String, f32>>>,
+    corpus_bigrams: Arc<PairTable>,
     total: f64,
     user: Arc<Index>,
-    exact_sounds: bool,
     exact_tones: bool,
 }
 
@@ -309,31 +329,23 @@ impl MemLexicon {
             index: Arc::new(index),
             common: Arc::new(common),
             boost: HashMap::new(),
+            weights: Arc::default(),
             bigrams: Arc::default(),
+            corpus_bigrams: Arc::default(),
             total,
             user: Arc::default(),
-            exact_sounds: false,
             exact_tones: false,
         }
     }
 
-    pub fn with_exact_matching(&self, sounds: bool, tones: bool) -> Self {
+    pub fn with_exact_tones(&self, tones: bool) -> Self {
         MemLexicon {
-            exact_sounds: sounds,
             exact_tones: tones,
             ..self.clone()
         }
     }
 
-    fn sound_queries(&self, base: &[Syllable]) -> Vec<Syllables> {
-        if self.exact_sounds {
-            Vec::new()
-        } else {
-            sound_alternatives(base)
-        }
-    }
-
-    fn tone_penalty(&self, typed: &[Syllable], key: &[Syllable], fuzzy: bool) -> Option<f32> {
+    fn tone_penalty(&self, typed: &[Syllable], key: &[Syllable]) -> Option<f32> {
         let mut total = 0.0;
         let mut wrong = 0;
         for (q, k) in typed.iter().zip(key.iter()) {
@@ -341,7 +353,7 @@ impl MemLexicon {
                 _ if q.tone == k.tone => 0.0,
                 _ if q.is_pending() => PENDING_PENALTY,
                 _ if key.len() > 1 && k.tone == Some(Tone::T5) => NEUTRAL_TONE_PENALTY,
-                _ if self.exact_tones || fuzzy || wrong > 0 => return None,
+                _ if self.exact_tones || wrong > 0 => return None,
                 _ => {
                     wrong += 1;
                     FUZZY_TONE_PENALTY
@@ -403,6 +415,13 @@ impl MemLexicon {
         self.boost = boost;
     }
 
+    pub fn with_weights(&self, weights: HashMap<String, f32>) -> Self {
+        MemLexicon {
+            weights: Arc::new(weights),
+            ..self.clone()
+        }
+    }
+
     pub fn with_boost(&self, boost: HashMap<String, f32>) -> Self {
         MemLexicon {
             boost,
@@ -419,6 +438,16 @@ impl MemLexicon {
             bigrams: Arc::new(bigrams),
             ..self.clone()
         }
+    }
+
+    /// Corpus word-pair bonuses (`前詞<TAB>後詞<TAB>加分`, natural-log units, `#` comments).
+    /// They are kept apart from the user's own pairs (`with_bigrams`), which are refreshed while
+    /// typing, and the two are added when looked up.
+    pub fn with_corpus_bigrams_tsv(&self, text: &str) -> Result<Self, String> {
+        Ok(MemLexicon {
+            corpus_bigrams: Arc::new(PairTable::from_tsv(text)?),
+            ..self.clone()
+        })
     }
 
     pub fn with_user_words(&self, words: &[(String, String, u32)]) -> Self {
@@ -455,7 +484,8 @@ impl MemLexicon {
     fn accumulate<'a>(&self, entries: &'a [Entry], penalty: f32, best: &mut HashMap<&'a str, f32>) {
         for e in entries {
             let boost = self.boost.get(e.text.as_str()).copied().unwrap_or(0.0);
-            let cost = e.cost + penalty - boost;
+            let weight = self.weights.get(e.text.as_str()).copied().unwrap_or(0.0);
+            let cost = e.cost + penalty - boost - weight;
             best.entry(e.text.as_str())
                 .and_modify(|c| *c = c.min(cost))
                 .or_insert(cost);
@@ -466,19 +496,13 @@ impl MemLexicon {
 impl Lexicon for MemLexicon {
     fn lookup(&self, syls: &[Syllable]) -> Vec<Entry> {
         let base = toneless(syls);
-        let alternatives = self.sound_queries(&base);
-        let queries = std::iter::once((&base, 0.0))
-            .chain(alternatives.iter().map(|q| (q, FUZZY_SOUND_PENALTY)));
         let mut best: HashMap<&str, f32> = HashMap::new();
-        let queries: Vec<(&Syllables, f32)> = queries.collect();
         for index in [&*self.index, &*self.user] {
-            for &(query, extra) in &queries {
-                for (key, entries) in index.sounding(query) {
-                    let Some(penalty) = self.tone_penalty(syls, key, extra > 0.0) else {
-                        continue;
-                    };
-                    self.accumulate(entries, extra + penalty, &mut best);
-                }
+            for (key, entries) in index.sounding(&base) {
+                let Some(penalty) = self.tone_penalty(syls, key) else {
+                    continue;
+                };
+                self.accumulate(entries, penalty, &mut best);
             }
         }
 
@@ -500,7 +524,7 @@ impl Lexicon for MemLexicon {
     fn has_prefix(&self, syls: &[Syllable]) -> bool {
         let base = toneless(syls);
         let known = |q: &Syllables| self.index.has_prefix(q) || self.user.has_prefix(q);
-        syls.is_empty() || known(&base) || self.sound_queries(&base).iter().any(known)
+        syls.is_empty() || known(&base)
     }
 
     fn is_common_syllable(&self, syl: &Syllable) -> bool {
@@ -508,11 +532,13 @@ impl Lexicon for MemLexicon {
     }
 
     fn bigram(&self, prev: &str, next: &str) -> f32 {
-        self.bigrams
+        let user = self
+            .bigrams
             .get(prev)
             .and_then(|m| m.get(next))
             .copied()
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        user + self.corpus_bigrams.get(prev, next)
     }
 }
 
@@ -895,46 +921,22 @@ mod tests {
     }
 
     #[test]
-    fn similar_sounds_fill_in_but_never_beat_the_typed_sound() {
-        let lex = MemLexicon::from_tsv("知道\tㄓ ㄉㄠˋ\t500\n資\tㄗ\t50\n知\tㄓ\t900\n").unwrap();
-        assert_eq!(texts(&lex.lookup(&syls("ㄗ ㄉㄠˋ"))), vec!["知道"]);
-        assert_eq!(texts(&lex.lookup(&syls("ㄗ"))), vec!["資", "知"]);
-        assert!(lex.has_prefix(&syls("ㄗ")));
-        assert!(lex.has_prefix(&syls("ㄗ ㄉㄠˋ")));
-    }
-
-    #[test]
     fn tolerances_do_not_stack_within_a_word() {
         let lex = MemLexicon::from_tsv("偏離\tㄆㄧㄢ ㄌㄧˊ\t10\n天氣\tㄊㄧㄢ ㄑㄧˋ\t10\n").unwrap();
-        assert_eq!(texts(&lex.lookup(&syls("ㄆㄧㄢ ㄋㄧˊ"))), vec!["偏離"]);
-        assert!(lex.lookup(&syls("ㄆㄧㄢˋ ㄋㄧˊ")).is_empty());
+        assert_eq!(texts(&lex.lookup(&syls("ㄆㄧㄢ ㄌㄧˇ"))), vec!["偏離"]);
+        assert!(lex.lookup(&syls("ㄆㄧㄢˋ ㄌㄧˇ")).is_empty());
+        assert!(lex.lookup(&syls("ㄆㄧㄢ ㄋㄧˊ")).is_empty());
         assert_eq!(texts(&lex.lookup(&syls("ㄊㄧㄢˋ ㄑㄧˋ"))), vec!["天氣"]);
         assert!(lex.lookup(&syls("ㄊㄧㄢˋ ㄑㄧˇ")).is_empty());
     }
 
     #[test]
-    fn exact_matching_turns_off_similar_sounds_and_wrong_tones() {
-        let base =
-            MemLexicon::from_tsv("知道\tㄓ ㄉㄠˋ\t500\n資\tㄗ\t50\n知\tㄓ\t900\n你\tㄋㄧˇ\t900\n")
-                .unwrap();
-        let sounds = base.with_exact_matching(true, false);
-        assert!(sounds.lookup(&syls("ㄗ ㄉㄠˋ")).is_empty());
-        assert_eq!(texts(&sounds.lookup(&syls("ㄗ"))), vec!["資"]);
-        assert!(!sounds.has_prefix(&syls("ㄓ ㄇ")));
-        assert_eq!(texts(&sounds.lookup(&syls("ㄋㄧˊ"))), vec!["你"]);
-
-        let tones = base.with_exact_matching(false, true);
+    fn exact_tones_turn_off_wrong_tone_matching() {
+        let base = MemLexicon::from_tsv("你\tㄋㄧˇ\t900\n").unwrap();
+        assert_eq!(texts(&base.lookup(&syls("ㄋㄧˊ"))), vec!["你"]);
+        let tones = base.with_exact_tones(true);
         assert!(tones.lookup(&syls("ㄋㄧˊ")).is_empty());
         assert_eq!(texts(&tones.lookup(&syls("ㄋㄧˇ"))), vec!["你"]);
-        assert_eq!(texts(&tones.lookup(&syls("ㄗ ㄉㄠˋ"))), vec!["知道"]);
-    }
-
-    #[test]
-    fn fuzzy_pairs_are_symmetric_and_loaded_from_the_data_file() {
-        let pairs = fuzzy_pairs();
-        assert!(pairs[&'ㄓ'].contains(&'ㄗ') && pairs[&'ㄗ'].contains(&'ㄓ'));
-        assert!(pairs[&'ㄣ'].contains(&'ㄥ'));
-        assert!(!pairs.contains_key(&'ㄅ'));
     }
 
     #[test]
@@ -953,6 +955,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(texts(&lex.lookup(&syls("ㄕㄨㄟˋ")))[0], "睡");
+    }
+
+    #[test]
+    fn corpus_bigrams_add_to_user_bigrams_and_survive_user_refresh() {
+        let base = MemLexicon::from_tsv("他\tㄊㄚ\t10\n在\tㄗㄞˋ\t10\n").unwrap();
+        let lex = base
+            .with_corpus_bigrams_tsv("# c\n他\t在\t0.5\n")
+            .unwrap()
+            .with_bigrams(HashMap::from([(("他".into(), "在".into()), 1.5)]));
+        assert!((lex.bigram("他", "在") - 2.0).abs() < 1e-6);
+        assert_eq!(lex.bigram("在", "他"), 0.0);
+        assert!(base.with_corpus_bigrams_tsv("他\t在\n").is_err());
     }
 
     #[test]
@@ -1018,6 +1032,16 @@ mod tests {
         assert_eq!(text, ["ㄨㄤˊ", "ㄒㄧㄥˊ"]);
         assert_eq!(lex.readings("王?"), None);
         assert_eq!(lex.readings(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn weights_reorder_candidates_and_survive_boosts() {
+        let base = MemLexicon::from_tsv("甲\tㄐㄧㄚˇ\t9\n乙\tㄐㄧㄚˇ\t1\n").unwrap();
+        let weighted = base.with_weights(HashMap::from([("乙".to_string(), 3.0)]));
+        assert_eq!(texts(&weighted.lookup(&syls("ㄐㄧㄚˇ"))), vec!["乙", "甲"]);
+        let boosted = weighted.with_boost(HashMap::from([("甲".to_string(), 0.5)]));
+        assert_eq!(texts(&boosted.lookup(&syls("ㄐㄧㄚˇ"))), vec!["乙", "甲"]);
+        assert_eq!(texts(&base.lookup(&syls("ㄐㄧㄚˇ"))), vec!["甲", "乙"]);
     }
 
     #[test]

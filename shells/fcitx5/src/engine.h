@@ -21,7 +21,6 @@
 #include <vector>
 
 FCITX_CONFIGURATION(SentiImeConfig,
-    fcitx::Option<bool> similarSounds{this, "SimilarSounds", "模糊音（ㄣ／ㄥ、ㄢ／ㄤ 等）", true};
     fcitx::Option<bool> wrongTones{this, "WrongTones", "容許聲調打錯", true};
     fcitx::Option<bool> typoFixing{this, "TypoFixing", "鍵盤鄰近鍵容錯（按到隔壁鍵時自動修正）", false};);
 

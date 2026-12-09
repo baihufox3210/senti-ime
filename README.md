@@ -20,7 +20,7 @@ A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the D
 - **English candidates**: ships with a frequency-ranked word list of about 47,000 words. Press `↓` on an English word to list spelling fixes (teh → the), inflections (go → went) and completions (hel → hello).
 - **Context-aware English**: finished English words are passed to the language model, which fixes inflections and commonly confused words from context, for example "I go to school yesterday" → went and "their is a cat" → there. Press Backspace to undo. Sentence starts and `i` are capitalized automatically.
 - **Full-width punctuation**: like Microsoft Zhuyin, use `Ctrl` plus a punctuation key (`Ctrl` `Shift` for symbols that need Shift). Plain punctuation keys stay half-width.
-- **Typo tolerance**: wrong tones, similar sounds (ㄓ/ㄗ, ㄣ/ㄥ … see `data/zh/fuzzy.txt`), adjacent-key slips and one extra or missing key are all recovered automatically. Correctly typed readings always win.
+- **Typo tolerance**: wrong tones, adjacent-key slips and one extra or missing key are all recovered automatically. Correctly typed readings always win.
 - **Personalization**: ranking adapts to the words you choose, remembers words you often put together (for example "他" is often followed by "在"), and learns new words you compose yourself, such as names. Input history is encrypted before it is written to disk. Input in password fields, terminals and password managers is never recorded, and history is kept for 180 days. Terminals and password managers are recognised both by the flags fcitx5 reports and by program name (`data/privacy.txt`), because many terminals do not set the terminal flag.
 
 ## Installation
@@ -127,12 +127,22 @@ To change the systemd service arguments, run `systemctl --user edit senti-ime-da
 The typo tolerance switches can be changed in the fcitx5 configuration tool (Senti 注音 → Configure), which writes `~/.config/senti-ime/config`. The file can also be edited by hand:
 
 ```
-similar_sounds = on   # ㄓ/ㄗ, ㄣ/ㄥ … (data/zh/fuzzy.txt)
 wrong_tones = on      # accept a syllable typed with the wrong tone
 typo_fixing = off     # adjacent-key slips and one extra or missing key
 ```
 
 The values above are the defaults. The daemon notices a changed file the next time a text field gets focus, so no restart is needed. Lines starting with `#` are comments (saving from the configuration tool rewrites the file without them). A line the daemon cannot understand is ignored and reported in a notification.
+
+### Word weights
+
+To reorder candidates without touching the lexicon, list words in `~/.config/senti-ime/weights.tsv`, one per line, as a word and a multiplier on its frequency:
+
+```
+哼    5      # rank 哼 above 亨
+亨    0.2
+```
+
+A multiplier above 1 moves the word up, below 1 moves it down; it applies to every reading of that word, on top of what the daemon learns from your input. The daemon re-reads the file the next time a text field gets focus. Lines it cannot understand are ignored and reported in the log.
 
 ### Notifications
 
