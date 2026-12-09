@@ -52,6 +52,7 @@ const USAGE: &str = "\
 用法：senti-ime-daemon [選項]
 
   --lexicon FILE      中文詞庫（預設在資料目錄找 lexicon.tsv，找不到用內建範例）
+  --bigram FILE       語料詞 bigram 加分（預設在資料目錄找 bigram.tsv，找不到就不用）
   --english FILE      英文字表（預設在資料目錄找 english.txt，找不到用內建範例）
   --model FILE        GGUF 語言模型（需 llama 功能；也可用 IME_LLAMA_MODEL，
                       預設在資料目錄找 models/model.gguf）
@@ -78,6 +79,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Args {
     lexicon: Option<PathBuf>,
+    bigram: Option<PathBuf>,
     english: Option<PathBuf>,
     model: Option<PathBuf>,
     llm_threads: Option<i32>,
@@ -96,6 +98,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
         let mut value = || it.next().ok_or_else(|| format!("{flag} 需要參數"));
         match flag.as_str() {
             "--lexicon" => a.lexicon = Some(value()?.into()),
+            "--bigram" => a.bigram = Some(value()?.into()),
             "--english" => a.english = Some(value()?.into()),
             "--model" => a.model = Some(value()?.into()),
             "--endpoint" => a.endpoint = Some(value()?),
@@ -147,6 +150,22 @@ fn load_text(explicit: Option<&Path>, name: &str, fallback: &str) -> io::Result<
     std::fs::read_to_string(&path)
         .map(|text| (text, false))
         .map_err(|e| io::Error::new(e.kind(), format!("讀取 {} 失敗：{e}", path.display())))
+}
+
+/// Corpus word-pair bonuses are optional: without `bigram.tsv` the decoder uses only the user's
+/// own pairs. A file that is present but malformed is an error, like a malformed lexicon.
+fn with_corpus_bigrams(lex: MemLexicon, explicit: Option<&Path>) -> io::Result<MemLexicon> {
+    let Some(path) = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| paths::find_data("bigram.tsv"))
+    else {
+        log!("找不到 bigram.tsv，不使用語料詞組搭配");
+        return Ok(lex);
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("讀取 {} 失敗：{e}", path.display())))?;
+    lex.with_corpus_bigrams_tsv(&text)
+        .map_err(|e| invalid("語料詞組搭配", e))
 }
 
 fn take_first_run_tip(dir: &Path) -> Option<String> {
@@ -753,6 +772,7 @@ fn run(args: Args) -> io::Result<()> {
     let (lexicon_src, sample_lexicon) =
         load_text(args.lexicon.as_deref(), "lexicon.tsv", SAMPLE_LEX)?;
     let lexicon = MemLexicon::from_tsv(&lexicon_src).map_err(|e| invalid("中文詞庫", e))?;
+    let lexicon = with_corpus_bigrams(lexicon, args.bigram.as_deref())?;
     let (watch, settings, problems) =
         ConfigWatch::new(paths::config_dir().join(CONFIG_FILE), lexicon.clone());
     for p in &problems {
