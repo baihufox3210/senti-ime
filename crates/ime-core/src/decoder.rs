@@ -358,6 +358,9 @@ impl RunCache {
                 if end <= p {
                     continue;
                 }
+                if joins_pending(&syls, k, end) {
+                    break;
+                }
                 let seg = &syls[k..end];
                 let prefix = lex.has_prefix(seg);
                 let mut entries = if prefix { lex.lookup(seg) } else { Vec::new() };
@@ -483,6 +486,14 @@ fn make_pick(entries: Vec<Entry>, seg: &[Syllable], max_alts: usize) -> Pick {
     }
 }
 
+/// A syllable still being typed must not form a word with the finished syllables before it.
+/// Otherwise words that merely start with the right sounds take over the finished text while the
+/// user types: after 並 the half-typed ㄏ matches 病號, so 並 flickers to 病 (and 試試 + ㄐㄧ to
+/// 是世紀). The finished text stays as decoded until the syllable is complete.
+fn joins_pending(syls: &[Syllable], from: usize, end: usize) -> bool {
+    end - from > 1 && syls[end - 1].is_pending()
+}
+
 fn map_locks(items: &[(Syllable, usize, usize)], locks: &[Lock]) -> Vec<RunLock> {
     let mut mapped: Vec<RunLock> = locks
         .iter()
@@ -589,6 +600,9 @@ fn run_nbest(
         for len in 1..=max_len.min(end) {
             let from = end - len;
             if covered[from] {
+                break;
+            }
+            if joins_pending(&syls, from, end) {
                 break;
             }
             let seg = &syls[from..end];

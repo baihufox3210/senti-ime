@@ -105,6 +105,10 @@ const LEARN_MAX_CHARS: usize = 6;
 const EN_LLM_VARIANTS: usize = 6;
 const NBEST_PER_CANDIDATE: usize = 8;
 const REPEAT_COST: f32 = 4.0;
+/// How much costlier keeping an absorbed model edit may be than the free reading before it is
+/// dropped, and how many decoder paths are searched for a reading that keeps it.
+const ABSORB_MARGIN: f32 = 4.0;
+const ABSORB_NBEST: usize = 16;
 const EN_VARIANTS_PER_WORD: usize = 3;
 
 #[derive(Debug, Clone)]
@@ -1067,6 +1071,71 @@ impl Engine {
         self.render(ctx)
     }
 
+    /// A language-model edit made while a word was still being typed must not pin it: once the user
+    /// types more and the decoder (without those edits) reads the range as part of a longer word,
+    /// the edit is re-decided. The cheapest reading that keeps the edited characters (possibly inside
+    /// a longer word) wins if it costs at most `ABSORB_MARGIN` more than the free reading; the edit
+    /// then moves onto that longer word (加 → 加劇 rather than 加具 or 家具). Otherwise the edit is
+    /// dropped: after ㄔㄨㄥˊ the model may turn 蟲 into 從, and when ㄒㄧㄣ follows, keeping 從 would
+    /// force the much costlier 從新 over 重新. Edits the user made (locked) are always kept.
+    fn drop_absorbed_auto(s: &mut CtxState, spans: &[Span], lex: &dyn Lexicon) {
+        if !s.overrides.values().any(|o| o.auto && !o.locked) {
+            return;
+        }
+        let base = s.locks(false);
+        let nbest = s.decoder.nbest_scored(spans, lex, &base, ABSORB_NBEST);
+        let Some((free_cost, free)) = nbest.first() else {
+            return;
+        };
+        let absorbed: Vec<(usize, usize)> = s
+            .overrides
+            .iter()
+            .filter(|&(&(b, e), o)| {
+                o.auto
+                    && !o.locked
+                    && free.iter().any(|g| {
+                        // Wait while the absorbing word is still being typed (pending syllable).
+                        !g.pending
+                            && g.raw.start <= b
+                            && e <= g.raw.end
+                            && (g.raw.start, g.raw.end) != (b, e)
+                    })
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        let syllables = |from: usize, to: usize| {
+            spans
+                .iter()
+                .filter(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)) && from <= sp.start && sp.end <= to)
+                .count()
+        };
+        for (b, e) in absorbed {
+            let Some(o) = s.overrides.remove(&(b, e)) else {
+                continue;
+            };
+            // Cheapest path whose word covering [b, e) shows the edited characters there.
+            let keep = nbest.iter().find_map(|(cost, sent)| {
+                let g = sent.iter().find(|g| g.raw.start <= b && e <= g.raw.end)?;
+                let skip = syllables(g.raw.start, b);
+                let take = syllables(b, e);
+                let shown: String = g.text.chars().skip(skip).take(take).collect();
+                (shown == o.text).then(|| (*cost, g.raw.clone(), g.text.clone()))
+            });
+            if let Some((cost, raw, text)) = keep
+                && cost - free_cost <= ABSORB_MARGIN
+            {
+                s.overrides.insert(
+                    (raw.start, raw.end),
+                    Override {
+                        text,
+                        locked: false,
+                        auto: true,
+                    },
+                );
+            }
+        }
+    }
+
     fn recompute(
         s: &mut CtxState,
         km: &dyn Keymap,
@@ -1075,8 +1144,9 @@ impl Engine {
         costs: &Costs,
     ) {
         let spans = segment(&s.raw, km, lex, en, costs);
-        let locks = s.locks(true);
         s.decoder.set_lead(context_tail(s.context.text()));
+        Self::drop_absorbed_auto(s, &spans, lex);
+        let locks = s.locks(true);
         let mut segs = s.decoder.decode(&spans, lex, &locks);
         let mut before = s.context.text().to_string();
         for g in &mut segs {
@@ -2462,6 +2532,64 @@ mod tests {
             f,
             Effect::AutoCorrectionReverted { from, to, .. } if from == "妳郝" && to == "你好"
         )));
+    }
+
+    const LEX_CHONG: &str = "蟲\tㄔㄨㄥˊ\t20\n崇\tㄔㄨㄥˊ\t10\n重\tㄔㄨㄥˊ\t5\n\
+                             新\tㄒㄧㄣ\t30\n心\tㄒㄧㄣ\t30\n重新\tㄔㄨㄥˊ ㄒㄧㄣ\t3000\n";
+
+    fn pick_auto(e: &mut Engine, want: &str) {
+        let job = last_job(e);
+        let best = job.candidates.iter().position(|c| c == want);
+        assert!(best.is_some(), "候選應包含 {want}：{:?}", job.candidates);
+        let res = LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+        assert_eq!(e.composition(CTX), want);
+    }
+
+    #[test]
+    fn llm_edit_on_a_lone_syllable_does_not_pin_a_longer_word() {
+        let mut e = engine_with(LEX_CHONG, EngineConfig::default());
+        type_str(&mut e, "tj/6");
+        pick_auto(&mut e, "崇");
+        type_str(&mut e, "vup ");
+        assert_eq!(e.composition(CTX), "重新");
+    }
+
+    #[test]
+    fn llm_edit_survives_when_the_word_is_not_absorbed() {
+        let lex = LEX_CHONG.replace("重新\tㄔㄨㄥˊ ㄒㄧㄣ\t3000\n", "");
+        let mut e = engine_with(&lex, EngineConfig::default());
+        type_str(&mut e, "tj/6");
+        pick_auto(&mut e, "崇");
+        type_str(&mut e, "vup ");
+        assert!(e.composition(CTX).starts_with('崇'), "{}", e.composition(CTX));
+    }
+
+    const LEX_JIA: &str = "家\tㄐㄧㄚ\t20\n加\tㄐㄧㄚ\t10\n劇\tㄐㄩˋ\t10\n具\tㄐㄩˋ\t10\n\
+                           家具\tㄐㄧㄚ ㄐㄩˋ\t50\n加劇\tㄐㄧㄚ ㄐㄩˋ\t40\n";
+
+    #[test]
+    fn llm_edit_survives_when_the_longer_word_is_about_as_likely() {
+        let mut e = engine_with(LEX_JIA, EngineConfig::default());
+        type_str(&mut e, "ru8 ");
+        pick_auto(&mut e, "加");
+        type_str(&mut e, "rm4");
+        assert_eq!(e.composition(CTX), "加劇");
+    }
+
+    #[test]
+    fn half_typed_syllable_does_not_flip_the_finished_word() {
+        let lex = "並\tㄅㄧㄥˋ\t20\n病\tㄅㄧㄥˋ\t10\n病號\tㄅㄧㄥˋ ㄏㄠˋ\t50\n好\tㄏㄠˇ\t30\n";
+        let mut e = engine_with(lex, EngineConfig::default());
+        type_str(&mut e, "1u/4");
+        assert_eq!(e.composition(CTX), "並");
+        type_str(&mut e, "cl");
+        assert!(e.composition(CTX).starts_with('並'), "{}", e.composition(CTX));
+        type_str(&mut e, "4");
+        assert_eq!(e.composition(CTX), "病號");
     }
 
     #[test]
