@@ -8,6 +8,7 @@ use llama_cpp_2::model::LlamaModel as Model;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::{LlamaBackendDeviceType, list_llama_ggml_backend_devices};
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -73,6 +74,34 @@ fn log_prob_with(logits: &[f32], lse: f32, token: LlamaToken) -> Option<f32> {
     lp.is_finite().then_some(lp)
 }
 
+/// log P(next token is any of `set`): used for the last token of a candidate, so a character that
+/// usually merges with what follows (並 → 並不、並且) is not penalised for being typed on its own.
+fn log_prob_set(logits: &[f32], lse: f32, set: &[LlamaToken]) -> Option<f32> {
+    let vals: Vec<f32> = set
+        .iter()
+        .filter_map(|t| logits.get(usize::try_from(t.0).ok()?).copied())
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    let lp = log_sum_exp(&vals) - lse;
+    lp.is_finite().then_some(lp)
+}
+
+/// Tokens whose piece starts with `piece` (always includes the token itself when its piece is
+/// non-empty). Pieces that are not complete UTF-8 are left alone.
+fn tokens_with_prefix(pieces: &[Vec<u8>], piece: &[u8]) -> Vec<LlamaToken> {
+    if piece.is_empty() || std::str::from_utf8(piece).is_err() {
+        return Vec::new();
+    }
+    pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.starts_with(piece))
+        .filter_map(|(i, _)| i32::try_from(i).ok().map(LlamaToken))
+        .collect()
+}
+
 fn top(logits: &[f32]) -> Option<(LlamaToken, f32)> {
     let (max, lse) = max_and_log_sum_exp(logits);
     let i = logits.iter().position(|&l| l == max)?;
@@ -123,6 +152,8 @@ pub struct LlamaModel {
     n_ctx: usize,
     on_gpu: bool,
     device: String,
+    pieces: Vec<Vec<u8>>,
+    prefix_sets: HashMap<LlamaToken, Vec<LlamaToken>>,
 }
 
 impl LlamaModel {
@@ -161,6 +192,8 @@ impl LlamaModel {
             n_ctx: n_ctx as usize,
             on_gpu: gpu.is_some(),
             device: gpu.unwrap_or_else(|| "CPU".into()),
+            pieces: Vec::new(),
+            prefix_sets: HashMap::new(),
         })
     }
 
@@ -179,6 +212,36 @@ impl LlamaModel {
             tokens.push(bos);
         }
         Some(tokens)
+    }
+
+    fn last_set(&mut self, tok: LlamaToken) -> Vec<LlamaToken> {
+        if let Some(s) = self.prefix_sets.get(&tok) {
+            return s.clone();
+        }
+        if self.pieces.is_empty() {
+            let vocab = self.model.vocab();
+            self.pieces = (0..vocab.n_tokens())
+                .map(|i| {
+                    let t = LlamaToken(i);
+                    if vocab.is_control(t) || vocab.is_eog(t) {
+                        Vec::new()
+                    } else {
+                        vocab.token_to_piece(t, false, None)
+                    }
+                })
+                .collect();
+        }
+        let piece = usize::try_from(tok.0)
+            .ok()
+            .and_then(|i| self.pieces.get(i))
+            .cloned()
+            .unwrap_or_default();
+        let mut set = tokens_with_prefix(&self.pieces, &piece);
+        if set.is_empty() {
+            set.push(tok);
+        }
+        self.prefix_sets.insert(tok, set.clone());
+        set
     }
 
     fn reset(&mut self) {
@@ -253,6 +316,7 @@ impl LlamaModel {
         start: usize,
         items: &[usize],
         tails: &[Vec<LlamaToken>],
+        sets: &[Vec<LlamaToken>],
         scores: &mut [f32],
     ) -> Option<()> {
         let path = |i: usize| &tails[i][..tails[i].len() - 1];
@@ -305,7 +369,12 @@ impl LlamaModel {
                     let logits = self.ctx.get_logits_ith(offset + i32::try_from(k).ok()?);
                     let lse = log_sum_exp(logits);
                     for &m in &g.members {
-                        scores[m] += log_prob_with(logits, lse, tails[m][g.depth + k + 1])?;
+                        let next = g.depth + k + 1;
+                        scores[m] += if next + 1 == tails[m].len() {
+                            log_prob_set(logits, lse, &sets[m])?
+                        } else {
+                            log_prob_with(logits, lse, tails[m][next])?
+                        };
                     }
                 }
                 let depth = g.depth + run;
@@ -341,6 +410,7 @@ impl LlamaModel {
         start: usize,
         items: &[usize],
         tails: &[Vec<LlamaToken>],
+        sets: &[Vec<LlamaToken>],
         scores: &mut [f32],
     ) -> Option<()> {
         let path = |i: usize| &tails[i][..tails[i].len() - 1];
@@ -364,7 +434,12 @@ impl LlamaModel {
         for (&i, &offset) in items.iter().zip(&offsets) {
             for k in 0..path(i).len() {
                 let logits = self.ctx.get_logits_ith(offset + i32::try_from(k).ok()?);
-                scores[i] += log_prob_with(logits, log_sum_exp(logits), tails[i][k + 1])?;
+                let lse = log_sum_exp(logits);
+                scores[i] += if k + 2 == tails[i].len() {
+                    log_prob_set(logits, lse, &sets[i])?
+                } else {
+                    log_prob_with(logits, lse, tails[i][k + 1])?
+                };
             }
         }
         Some(())
@@ -378,17 +453,48 @@ impl LlamaModel {
 
 impl LanguageModel for LlamaModel {
     fn score(&mut self, context: &str, candidates: &[String]) -> Option<Vec<f32>> {
+        // Left edge: tokenize context + candidate together and score from the first token that
+        // differs from the context's own tokenization ("，並且" is one token, so "，" then "並" is
+        // never seen in training). The shared part stays in the main sequence.
         let prefix = self.prefix_tokens(context)?;
-        self.sync_main(&prefix)?;
-        let start = prefix.len();
-        let tails: Vec<Vec<LlamaToken>> = candidates
+        let joints: Vec<Vec<LlamaToken>> = candidates
             .iter()
-            .map(|c| self.model.vocab().tokenize(c.as_bytes(), false, false))
+            .map(|c| {
+                if c.is_empty() {
+                    return Some(prefix.clone());
+                }
+                let mut joint = self.prefix_tokens(&format!("{context}{c}"))?;
+                // prefix_tokens adds BOS by hand when the context alone tokenizes to nothing
+                if prefix.first() != joint.first() && prefix.len() == 1 {
+                    joint.insert(0, prefix[0]);
+                }
+                Some(joint)
+            })
+            .collect::<Option<_>>()?;
+        let keep = joints
+            .iter()
+            .map(|j| common_prefix(&prefix, j))
+            .min()
+            .unwrap_or(prefix.len())
+            .max(1)
+            .min(prefix.len());
+        let base = prefix[..keep].to_vec();
+        if joints.iter().any(|j| j.len() < keep || j[..keep] != base[..]) {
+            return None;
+        }
+        self.sync_main(&base)?;
+        let start = keep;
+        let tails: Vec<Vec<LlamaToken>> = joints.iter().map(|j| j[keep..].to_vec()).collect();
+        // Right edge: the last token counts every token that starts with its text.
+        let sets: Vec<Vec<LlamaToken>> = tails
+            .iter()
+            .map(|t| t.last().map(|&l| self.last_set(l)).unwrap_or_default())
             .collect();
         let lse = log_sum_exp(&self.last_logits);
         let mut scores = Vec::with_capacity(tails.len());
-        for tail in &tails {
+        for (tail, set) in tails.iter().zip(&sets) {
             scores.push(match tail.first() {
+                Some(_) if tail.len() == 1 => log_prob_set(&self.last_logits, lse, set)?,
                 Some(&first) => log_prob_with(&self.last_logits, lse, first)?,
                 None => 0.0,
             });
@@ -425,9 +531,9 @@ impl LanguageModel for LlamaModel {
             let (group, tail_rest) = rest.split_at(take);
             rest = tail_rest;
             let ok = if flat {
-                self.score_flat(start, group, &tails, &mut scores)
+                self.score_flat(start, group, &tails, &sets, &mut scores)
             } else {
-                self.score_tree(start, group, &tails, &mut scores)
+                self.score_tree(start, group, &tails, &sets, &mut scores)
             };
             for b in 0..MAX_BRANCHES {
                 self.clear_seq(SCRATCH + b as i32);
@@ -588,6 +694,27 @@ mod tests {
         );
         assert_eq!(log_prob(&logits, LlamaToken(3)), None);
         assert_eq!(log_prob(&logits, LlamaToken(-1)), None);
+    }
+
+    #[test]
+    fn prefix_set_covers_longer_tokens() {
+        let pieces: Vec<Vec<u8>> = ["並", "並不", "並且", "病", "，並且", ""]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        let set = tokens_with_prefix(&pieces, "並".as_bytes());
+        assert_eq!(set, vec![LlamaToken(0), LlamaToken(1), LlamaToken(2)]);
+        assert!(tokens_with_prefix(&pieces, b"").is_empty());
+        assert!(tokens_with_prefix(&pieces, &"並".as_bytes()[..2]).is_empty());
+    }
+
+    #[test]
+    fn log_prob_set_sums_probabilities() {
+        let logits = [0.0f32, 0.0, 0.0, 0.0];
+        let lse = log_sum_exp(&logits);
+        let lp = log_prob_set(&logits, lse, &[LlamaToken(0), LlamaToken(1)]).unwrap();
+        assert!((lp - 0.5f32.ln()).abs() < 1e-5);
+        assert_eq!(log_prob_set(&logits, lse, &[]), None);
     }
 
     #[test]
