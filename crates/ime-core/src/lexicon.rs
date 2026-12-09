@@ -186,7 +186,7 @@ impl PairTable {
     pub fn from_tsv(text: &str) -> Result<Self, String> {
         let mut ids: HashMap<Box<str>, u32> = HashMap::new();
         let mut rows: Vec<(u64, f32)> = Vec::new();
-        let mut id = |w: &str, ids: &mut HashMap<Box<str>, u32>| {
+        let id = |w: &str, ids: &mut HashMap<Box<str>, u32>| {
             let n = ids.len() as u32;
             *ids.entry(w.into()).or_insert(n)
         };
