@@ -33,6 +33,7 @@ const HISTORY_OFF_NOTICE: &str = "輸入紀錄已停用（無法取得金鑰或�
 const FIRST_RUN_TIP: &str = "Senti 注音快速說明：按 ↓ 開啟選字；Tab 切換中英；Ctrl 加標點鍵輸入全形標點；大寫字母強制英文。";
 const TIPS_MARKER: &str = "tips-shown";
 const CONFIG_FILE: &str = "config";
+const WEIGHTS_FILE: &str = "weights.tsv";
 
 const BOOST_SCALE: f32 = 0.5;
 const BIGRAM_SCALE: f32 = 1.0;
@@ -315,20 +316,34 @@ struct Shared {
 
 struct ConfigWatch {
     path: PathBuf,
+    weights_path: PathBuf,
     base: MemLexicon,
     state: Mutex<(config::Settings, Option<SystemTime>)>,
+    weights: Mutex<(Arc<config::Weights>, Option<SystemTime>)>,
 }
 
 impl ConfigWatch {
     fn new(path: PathBuf, base: MemLexicon) -> (Self, config::Settings, Vec<String>) {
+        let weights_path = path.with_file_name(WEIGHTS_FILE);
         let stamp = modified(&path);
-        let (settings, problems) = config::load(&path);
+        let (settings, mut problems) = config::load(&path);
+        let (weights, weight_problems) = config::load_weights(&weights_path);
+        problems.extend(weight_problems.into_iter().map(|p| format!("{WEIGHTS_FILE}：{p}")));
         let watch = ConfigWatch {
+            weights: Mutex::new((Arc::new(weights), modified(&weights_path))),
+            weights_path,
             path,
             base,
             state: Mutex::new((settings, stamp)),
         };
         (watch, settings, problems)
+    }
+
+    fn tuned(&self, base: &MemLexicon) -> MemLexicon {
+        let settings = lock(&self.state).0;
+        let weights = lock(&self.weights).0.clone();
+        base.with_exact_tones(!settings.wrong_tones)
+            .with_weights((*weights).clone())
     }
 }
 
@@ -336,45 +351,56 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn exact_matching(base: &MemLexicon, s: &config::Settings) -> MemLexicon {
-    base.with_exact_matching(!s.similar_sounds, !s.wrong_tones)
-}
-
 fn reload_settings(shared: &Shared) {
     let Some(watch) = &shared.config else {
         return;
     };
+    let mut changed = false;
+
+    let stamp = modified(&watch.weights_path);
+    let mut weights = lock(&watch.weights);
+    if weights.1 != stamp {
+        weights.1 = stamp;
+        let (new, problems) = config::load_weights(&watch.weights_path);
+        for p in &problems {
+            log!("{WEIGHTS_FILE}：{p}");
+        }
+        log!("套用新的詞頻加權：{} 個詞", new.len());
+        weights.0 = Arc::new(new);
+        changed = true;
+    }
+    drop(weights);
+
     let stamp = modified(&watch.path);
     let mut state = lock(&watch.state);
-    if state.1 == stamp {
-        return;
+    if state.1 != stamp {
+        state.1 = stamp;
+        let (new, problems) = config::load(&watch.path);
+        for p in &problems {
+            log!("設定檔：{p}");
+        }
+        if new != state.0 {
+            let old = std::mem::replace(&mut state.0, new);
+            log!(
+                "套用新設定：聲調容錯 {}、鍵盤鄰近鍵容錯 {}",
+                on_off(new.wrong_tones),
+                on_off(new.typo_fixing)
+            );
+            if old.typo_fixing != new.typo_fixing {
+                lock(&shared.engine).set_typo_fix(new.typo_fixing);
+            }
+            changed |= old.wrong_tones != new.wrong_tones;
+        }
     }
-    state.1 = stamp;
-    let (new, problems) = config::load(&watch.path);
-    for p in &problems {
-        log!("設定檔：{p}");
-    }
-    if new == state.0 {
-        return;
-    }
-    let old = std::mem::replace(&mut state.0, new);
     drop(state);
-    log!(
-        "套用新設定：模糊音 {}、聲調容錯 {}、鍵盤鄰近鍵容錯 {}",
-        on_off(new.similar_sounds),
-        on_off(new.wrong_tones),
-        on_off(new.typo_fixing)
-    );
-    if old.typo_fixing != new.typo_fixing {
-        lock(&shared.engine).set_typo_fix(new.typo_fixing);
-    }
-    if (old.similar_sounds, old.wrong_tones) != (new.similar_sounds, new.wrong_tones) {
+
+    if changed {
         let queued = shared
             .history
             .as_ref()
             .is_some_and(|tx| tx.send(HistoryMsg::Refresh).is_ok());
         if !queued {
-            lock(&shared.engine).set_lexicon(Arc::new(exact_matching(&watch.base, &new)));
+            lock(&shared.engine).set_lexicon(Arc::new(watch.tuned(&watch.base)));
         }
     }
 }
@@ -643,7 +669,7 @@ fn apply_result(shared: &Shared, res: LlmResult) {
 
 fn refresh(shared: &Shared, base: &MemLexicon, rec: &mut Recorder) {
     let lex = match &shared.config {
-        Some(watch) => boosted(&exact_matching(base, &lock(&watch.state).0), rec),
+        Some(watch) => boosted(&watch.tuned(base), rec),
         None => boosted(base, rec),
     };
     lock(&shared.engine).set_lexicon(Arc::new(lex));
@@ -732,7 +758,7 @@ fn run(args: Args) -> io::Result<()> {
     for p in &problems {
         log!("設定檔：{p}");
     }
-    let base = exact_matching(&lexicon, &settings);
+    let base = watch.tuned(&lexicon);
 
     let mut notices = Vec::new();
     if sample_lexicon || sample_english {
@@ -1519,7 +1545,7 @@ mod tests {
         let shared = Shared {
             engine: Mutex::new(Engine::new(
                 Box::new(Dachen),
-                Arc::new(exact_matching(&lexicon, &settings)),
+                Arc::new(watch.tuned(&lexicon)),
                 english(),
                 EngineConfig::default(),
             )),
@@ -1554,6 +1580,28 @@ mod tests {
         reload_settings(&shared);
         assert_eq!(type_and_clear(&shared, 1, "s3"), "s3");
         assert!(!lock(&shared.config.as_ref().unwrap().state).0.wrong_tones);
+
+        let weights = dir.0.join(WEIGHTS_FILE);
+        std::fs::write(&weights, "擬 100\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&weights)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(3))
+            .unwrap();
+        let before = lock(&shared.engine).composition(1);
+        reload_settings(&shared);
+        let mut e = lock(&shared.engine);
+        for c in "su3".chars() {
+            e.handle(ShellMsg::Key {
+                ctx: 1,
+                key: KeyEvent::char(c),
+            });
+        }
+        let top = e.composition(1);
+        drop(e);
+        assert_eq!(before, "");
+        assert_eq!(top, "擬");
     }
 
     #[test]
