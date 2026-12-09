@@ -60,8 +60,8 @@ pub struct PredictorConfig {
 impl Default for PredictorConfig {
     fn default() -> Self {
         PredictorConfig {
-            switch_margin: 3.0,
-            min_switch_margin: 3.0,
+            switch_margin: 5.0,
+            min_switch_margin: 5.0,
             ghost_max_chars: 8,
             ghost_min_prob: 0.3,
             max_context_chars: 200,
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn decoder_cost_gap_raises_the_margin() {
-        let scores = Some(vec![-28.5, -24.0, -22.0]);
+        let scores = Some(vec![-28.5, -23.0, -22.0]);
         let mut j = job(&["片你的", "騙你的", "遍你的"]);
         let cases = [
             (vec![Some(10.0), Some(10.1), Some(14.0)], Some(1)),
