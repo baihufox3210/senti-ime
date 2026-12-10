@@ -716,6 +716,7 @@ impl Engine {
                 let s = self.state_mut(ctx);
                 s.caps = caps | privacy::caps_for(&program);
                 s.program = program;
+                self.prime(ctx);
                 pass_with(self.render(ctx))
             }
             ShellMsg::FocusOut { ctx } => {
@@ -735,6 +736,7 @@ impl Engine {
                     let chars = text[..end].chars().count();
                     s.context.set_surrounding(&text, chars);
                 }
+                self.prime(ctx);
                 pass()
             }
             ShellMsg::Reset { ctx } => {
@@ -744,6 +746,23 @@ impl Engine {
                 pass_with(self.render(ctx))
             }
             ShellMsg::Key { ctx, key } => self.key(ctx, key),
+        }
+    }
+
+    fn prime(&mut self, ctx: CtxId) {
+        if !self.cfg.enable_llm {
+            return;
+        }
+        if let Some(s) = self.ctxs.get(&ctx)
+            && s.record()
+            && s.raw.is_empty()
+            && !s.context.text().is_empty()
+        {
+            self.effects.push(Effect::Llm(LlmJob::priming(
+                ctx,
+                s.generation,
+                s.context.text().to_string(),
+            )));
         }
     }
 
@@ -2640,6 +2659,52 @@ mod tests {
         named(&mut e, NamedKey::Escape);
         type_str(&mut e, "su3cl3the");
         assert_eq!(e.composition(CTX), "你好the");
+    }
+
+    fn surrounding(e: &mut Engine, text: &str) {
+        e.handle(ShellMsg::Surrounding {
+            ctx: CTX,
+            text: text.into(),
+            cursor: text.len() as u32,
+        });
+    }
+
+    #[test]
+    fn known_context_primes_the_model_when_nothing_is_being_typed() {
+        let mut e = engine();
+        e.take_effects();
+        surrounding(&mut e, "你好");
+        let job = last_job(&mut e);
+        assert!(job.is_priming());
+        assert_eq!(job.context, "你好");
+
+        type_str(&mut e, "su3");
+        e.take_effects();
+        surrounding(&mut e, "你好嗎");
+        assert!(e.take_effects().is_empty());
+    }
+
+    #[test]
+    fn priming_is_skipped_without_context_a_model_or_for_private_fields() {
+        let mut e = engine();
+        e.take_effects();
+        focus(&mut e, 0);
+        assert!(e.take_effects().is_empty());
+
+        let off = EngineConfig {
+            enable_llm: false,
+            ..EngineConfig::default()
+        };
+        let mut e = engine_with(LEX, off);
+        e.take_effects();
+        surrounding(&mut e, "你好");
+        assert!(e.take_effects().is_empty());
+
+        let mut e = engine();
+        focus(&mut e, caps::PASSWORD);
+        e.take_effects();
+        surrounding(&mut e, "你好");
+        assert!(e.take_effects().is_empty());
     }
 
     #[test]

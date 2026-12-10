@@ -787,12 +787,17 @@ fn model_ghost(predictor: &mut ModelGhost, context: &str, typed: &str) -> Option
 }
 
 #[cfg(feature = "llama")]
-fn confirm_completion(predictor: &mut ModelGhost, text: &str, hint: &CompletionHint) -> bool {
-    predictor.confirms_completion(text, hint)
+fn confirm_completion(
+    predictor: &mut ModelGhost,
+    context: &str,
+    shown: &str,
+    hint: &CompletionHint,
+) -> bool {
+    predictor.confirms_completion(context, shown, hint)
 }
 
 #[cfg(not(feature = "llama"))]
-fn confirm_completion(never: &mut ModelGhost, _: &str, _: &CompletionHint) -> bool {
+fn confirm_completion(never: &mut ModelGhost, _: &str, _: &str, _: &CompletionHint) -> bool {
     match *never {}
 }
 
@@ -812,7 +817,7 @@ fn word_ghost(
     readings: &HashMap<String, Vec<Syllable>>,
     typed: &str,
     min_conf: f32,
-    confirm: &mut dyn FnMut(&str, &CompletionHint) -> Option<bool>,
+    confirm: &mut dyn FnMut(&str, &str, &CompletionHint) -> Option<bool>,
 ) -> Option<Ghost> {
     use ime_core::Lexicon as _;
     let chars: Vec<char> = typed.chars().collect();
@@ -845,7 +850,7 @@ fn word_ghost(
             })
         })
         .max_by(|a, b| a.conf.total_cmp(&b.conf))?;
-    confirm(&format!("{context}{typed}"), &hint)
+    confirm(context, typed, &hint)
         .unwrap_or(true)
         .then(|| Ghost {
             text: hint.rest,
@@ -931,8 +936,8 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
             }
             let word = |pred: &mut Option<ModelGhost>| {
                 let min = opts.complete?;
-                word_ghost(lex_now, &context, &readings, typed, min, &mut |t, h| {
-                    Some(confirm_completion(pred.as_mut()?, t, h))
+                word_ghost(lex_now, &context, &readings, typed, min, &mut |c, t, h| {
+                    Some(confirm_completion(pred.as_mut()?, c, t, h))
                 })
             };
             if opts.complete_first

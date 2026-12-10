@@ -73,8 +73,8 @@ impl Default for PredictorConfig {
             completion_weight: 0.45,
             completion_floor: -5.5,
             max_context_chars: 200,
-            debounce: Duration::from_millis(45),
-            gpu_debounce: Duration::from_millis(45),
+            debounce: Duration::from_millis(15),
+            gpu_debounce: Duration::from_millis(15),
         }
     }
 }
@@ -119,21 +119,28 @@ pub fn trim_prediction(raw: &str, max_units: usize) -> Option<String> {
     (!out.trim().is_empty()).then_some(out)
 }
 
-fn tail(text: &str, max_chars: usize) -> &str {
+fn tail_start(text: &str, max_chars: usize) -> usize {
     let skip = text.chars().count().saturating_sub(max_chars);
     text.char_indices()
         .nth(skip)
-        .map_or(if skip == 0 { text } else { "" }, |(i, _)| &text[i..])
+        .map_or(if skip == 0 { 0 } else { text.len() }, |(i, _)| i)
 }
+
+const ANCHOR_CHARS: usize = 24;
 
 pub struct Predictor {
     model: Box<dyn LanguageModel>,
     cfg: PredictorConfig,
+    anchor: String,
 }
 
 impl Predictor {
     pub fn new(model: Box<dyn LanguageModel>, cfg: PredictorConfig) -> Self {
-        Predictor { model, cfg }
+        Predictor {
+            model,
+            cfg,
+            anchor: String::new(),
+        }
     }
 
     pub fn config(&self) -> &PredictorConfig {
@@ -152,10 +159,33 @@ impl Predictor {
         self.model.name()
     }
 
-    pub fn confirms_completion(&mut self, text: &str, hint: &CompletionHint) -> bool {
-        let context = tail(text, self.cfg.max_context_chars);
+    fn window<'a>(&mut self, context: &'a str) -> &'a str {
+        let max = self.cfg.max_context_chars;
+        if max == 0 {
+            return "";
+        }
+        let kept = (!self.anchor.is_empty())
+            .then(|| context.find(&self.anchor))
+            .flatten();
+        let start = match kept {
+            Some(i) if context[i..].chars().count() <= max => i,
+            Some(_) => tail_start(context, max / 2),
+            None => tail_start(context, max),
+        };
+        let window = &context[start..];
+        self.anchor = window.chars().take(ANCHOR_CHARS).collect();
+        window
+    }
+
+    pub fn confirms_completion(
+        &mut self,
+        context: &str,
+        shown: &str,
+        hint: &CompletionHint,
+    ) -> bool {
+        let text = format!("{}{shown}", self.window(context));
         self.model
-            .score(context, std::slice::from_ref(&hint.rest))
+            .score(&text, std::slice::from_ref(&hint.rest))
             .and_then(|s| s.first().copied())
             .is_some_and(|lp| {
                 hint.conf.ln() + self.cfg.completion_weight * lp >= self.cfg.completion_floor
@@ -209,7 +239,7 @@ impl Predictor {
     }
 
     fn rerank(&mut self, job: &LlmJob) -> Option<usize> {
-        let context = tail(&job.context, self.cfg.max_context_chars);
+        let context = self.window(&job.context);
         let scoring = if context.trim().is_empty() {
             NEUTRAL_CONTEXT
         } else {
@@ -231,7 +261,7 @@ impl Predictor {
         if !self.wants_ghost(job) {
             return Some(None);
         }
-        let context = tail(&job.context, self.cfg.max_context_chars);
+        let context = self.window(&job.context);
         let ghost = job
             .candidates
             .get(best.unwrap_or(0))
@@ -254,7 +284,18 @@ impl Predictor {
         (!stale()).then_some(ghost)
     }
 
+    fn prime(&mut self, context: &str) {
+        let window = self.window(context);
+        if !window.trim().is_empty() {
+            self.model.score(window, &[String::new()]);
+        }
+    }
+
     fn work(&mut self, job: &LlmJob, stale: &dyn Fn() -> bool, send: &dyn Fn(LlmResult) -> bool) {
+        if job.is_priming() {
+            self.prime(&job.context);
+            return;
+        }
         let best = self.rerank(job);
         if stale() {
             return;
@@ -271,7 +312,7 @@ impl Predictor {
         if best.is_none()
             && let Some(hint) = &job.completion
             && let Some(shown) = job.candidates.first()
-            && self.confirms_completion(&format!("{}{shown}", job.context), hint)
+            && self.confirms_completion(&job.context, shown, hint)
         {
             if !stale() {
                 send(result(None, Some((hint.rest.clone(), Vec::new()))));
@@ -381,7 +422,9 @@ impl PredictorWorker {
                             let send = |res| tx.send(res).is_ok();
                             predictor.work(&job, &stale, &send);
                             worker.finish(&job);
-                            idle_at = idle_after(&unload);
+                            if !job.is_priming() {
+                                idle_at = idle_after(&unload);
+                            }
                         }
                     }
                 }
@@ -475,7 +518,7 @@ impl Shared {
             if q.closed {
                 return None;
             }
-            if eager && !q.pending.is_empty() {
+            if eager && q.pending.values().any(|(job, _)| !job.is_priming()) {
                 return Some(Next::Wanted);
             }
             let now = Instant::now();
@@ -908,6 +951,10 @@ mod tests {
         assert_eq!(p.run(&j).ghost.as_deref(), Some(" know how"));
     }
 
+    fn tail(text: &str, max_chars: usize) -> &str {
+        &text[tail_start(text, max_chars)..]
+    }
+
     #[test]
     fn tail_keeps_the_last_characters() {
         assert_eq!(tail("一二三", 2), "二三");
@@ -1226,6 +1273,107 @@ mod tests {
             .unwrap();
         assert_eq!(r.best, Some(1));
         assert_eq!(*events.lock().unwrap(), ["unload", "load"]);
+    }
+
+    #[test]
+    fn priming_scores_the_window_and_sends_nothing() {
+        let (mut p, seen) = scripted(Some(vec![0.0]), Some("好"));
+        let r = p.run(&LlmJob::priming(1, 4, "你好".into()));
+        assert_eq!((r.best, r.ghost), (None, None));
+        assert_eq!(*seen.lock().unwrap(), vec!["score:你好".to_string()]);
+
+        let (mut p, seen) = scripted(Some(vec![0.0]), None);
+        p.run(&LlmJob::priming(1, 4, "  ".into()));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn priming_does_not_wake_an_unloaded_model() {
+        struct Source(Arc<Mutex<Vec<&'static str>>>);
+        impl ModelSource for Source {
+            fn load(&mut self) -> Option<Box<dyn LanguageModel>> {
+                self.0.lock().unwrap().push("load");
+                Some(Box::new(NullModel))
+            }
+            fn unloaded(&mut self) {
+                self.0.lock().unwrap().push("unload");
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let worker = PredictorWorker::spawn_unloading(
+            Predictor::new(
+                Box::new(NullModel),
+                PredictorConfig {
+                    debounce: Duration::ZERO,
+                    ..PredictorConfig::default()
+                },
+            ),
+            Duration::from_millis(30),
+            Box::new(Source(Arc::clone(&events))),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while events.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.submit(LlmJob::priming(1, 1, "你好".into()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*events.lock().unwrap(), ["unload"]);
+        worker.submit(job(&["a", "b"]));
+        worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(*events.lock().unwrap(), ["unload", "load"]);
+    }
+
+    #[test]
+    fn the_context_window_slides_in_halves_so_the_cache_survives() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut p = Predictor::new(
+            Box::new(Scripted {
+                scores: Some(vec![0.0, 0.0]),
+                seen: Arc::clone(&seen),
+                ghost: None,
+            }),
+            PredictorConfig {
+                max_context_chars: 10,
+                ..PredictorConfig::default()
+            },
+        );
+        let alphabet = "abcdefghijklmnopqrstuvwxyz";
+        for n in 8..=17 {
+            p.run(&LlmJob {
+                context: alphabet[..n].into(),
+                ..job(&["x", "y"])
+            });
+        }
+        p.run(&LlmJob {
+            context: "ZZZZZZZZZZZZZZZZZZ".into(),
+            ..job(&["x", "y"])
+        });
+        let windows: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.strip_prefix("score:").map(String::from))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                "abcdefgh",
+                "abcdefghi",
+                "abcdefghij",
+                "ghijk",
+                "ghijkl",
+                "ghijklm",
+                "ghijklmn",
+                "ghijklmno",
+                "ghijklmnop",
+                "mnopq",
+                "ZZZZZZZZZZ",
+            ]
+        );
     }
 
     #[test]

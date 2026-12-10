@@ -18,6 +18,25 @@ pub struct LlmJob {
 }
 
 impl LlmJob {
+    pub fn priming(ctx: CtxId, generation: u64, context: String) -> Self {
+        LlmJob {
+            ctx,
+            generation,
+            context,
+            candidates: vec![String::new()],
+            costs: vec![None],
+            want_prediction: false,
+            completion: None,
+        }
+    }
+
+    pub fn is_priming(&self) -> bool {
+        !self.want_prediction
+            && self.completion.is_none()
+            && !self.candidates.is_empty()
+            && self.candidates.iter().all(String::is_empty)
+    }
+
     pub fn cost(&self, i: usize) -> Option<f32> {
         self.costs.get(i).copied().flatten()
     }
