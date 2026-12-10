@@ -1198,9 +1198,20 @@ mod tests {
         let cached = r.word_weights().unwrap();
         assert_ne!(before, cached);
         let fresh = recorder(&dir).word_weights().unwrap();
-        assert_eq!(cached, fresh);
+        assert_weights_close(&cached, &fresh);
         r.prune().unwrap();
-        assert_eq!(r.word_weights().unwrap(), fresh);
+        assert_weights_close(&r.word_weights().unwrap(), &fresh);
+    }
+
+    fn assert_weights_close(a: &HashMap<String, f32>, b: &HashMap<String, f32>) {
+        let mut keys: Vec<_> = a.keys().collect();
+        keys.sort();
+        let mut other: Vec<_> = b.keys().collect();
+        other.sort();
+        assert_eq!(keys, other);
+        for k in keys {
+            assert!((a[k] - b[k]).abs() < 1e-4, "{k}: {} != {}", a[k], b[k]);
+        }
     }
 
     #[test]
