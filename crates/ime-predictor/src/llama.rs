@@ -912,6 +912,7 @@ mod tests {
                 candidates: strings(cands),
                 costs: vec![],
                 want_prediction: false,
+                completion: None,
             };
             assert_eq!(p.run(&job).best, *want, "{cands:?}");
         }

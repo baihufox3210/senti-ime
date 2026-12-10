@@ -1,4 +1,4 @@
-use ime_core::llm::{LlmJob, LlmResult};
+use ime_core::llm::{CompletionHint, LlmJob, LlmResult};
 use ime_protocol::CtxId;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -56,6 +56,8 @@ pub struct PredictorConfig {
     pub min_switch_margin: f32,
     pub ghost_max_chars: usize,
     pub ghost_min_prob: f32,
+    pub completion_weight: f32,
+    pub completion_floor: f32,
     pub max_context_chars: usize,
     pub debounce: Duration,
     pub gpu_debounce: Duration,
@@ -68,6 +70,8 @@ impl Default for PredictorConfig {
             min_switch_margin: 5.0,
             ghost_max_chars: 8,
             ghost_min_prob: 0.5,
+            completion_weight: 0.45,
+            completion_floor: -5.5,
             max_context_chars: 200,
             debounce: Duration::from_millis(45),
             gpu_debounce: Duration::from_millis(45),
@@ -146,6 +150,16 @@ impl Predictor {
 
     pub fn model_name(&self) -> &str {
         self.model.name()
+    }
+
+    pub fn confirms_completion(&mut self, text: &str, hint: &CompletionHint) -> bool {
+        let context = tail(text, self.cfg.max_context_chars);
+        self.model
+            .score(context, std::slice::from_ref(&hint.rest))
+            .and_then(|s| s.first().copied())
+            .is_some_and(|lp| {
+                hint.conf.ln() + self.cfg.completion_weight * lp >= self.cfg.completion_floor
+            })
     }
 
     fn margin(&self, job: &LlmJob, i: usize) -> f32 {
@@ -254,6 +268,16 @@ impl Predictor {
                 ..LlmResult::empty(job)
             }
         };
+        if best.is_none()
+            && let Some(hint) = &job.completion
+            && let Some(shown) = job.candidates.first()
+            && self.confirms_completion(&format!("{}{shown}", job.context), hint)
+        {
+            if !stale() {
+                send(result(None, Some((hint.rest.clone(), Vec::new()))));
+            }
+            return;
+        }
         if !self.wants_ghost(job) {
             send(result(best, None));
             return;
@@ -547,6 +571,7 @@ mod tests {
             candidates: c.iter().map(|s| s.to_string()).collect(),
             costs: vec![],
             want_prediction: false,
+            completion: None,
         }
     }
 
@@ -607,6 +632,46 @@ mod tests {
             Predictor::new(Box::new(model), PredictorConfig::default()),
             seen,
         )
+    }
+
+    fn completion_job(context: &str) -> LlmJob {
+        LlmJob {
+            context: context.into(),
+            want_prediction: true,
+            completion: Some(CompletionHint {
+                rest: "謝".into(),
+                conf: 0.5,
+            }),
+            ..job(&["謝"])
+        }
+    }
+
+    #[test]
+    fn a_completion_the_model_finds_likely_becomes_the_ghost_without_generating() {
+        let (mut p, seen) = scripted(Some(vec![-1.0]), Some("好"));
+        let r = p.run(&completion_job("你好"));
+        assert_eq!(r.ghost.as_deref(), Some("謝"));
+        assert!(r.ghost_breaks.is_empty());
+        assert_eq!(*seen.lock().unwrap(), vec!["score:你好謝".to_string()]);
+    }
+
+    #[test]
+    fn a_completion_the_model_finds_unlikely_falls_back_to_generating() {
+        let (mut p, seen) = scripted(Some(vec![-20.0]), Some("好"));
+        let r = p.run(&completion_job("你好"));
+        assert_eq!(r.ghost.as_deref(), Some("好"));
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("predict:"))
+        );
+    }
+
+    #[test]
+    fn a_completion_is_not_confirmed_when_the_model_cannot_score() {
+        let (mut p, _) = scripted(None, Some("好"));
+        assert_eq!(p.run(&completion_job("")).ghost.as_deref(), Some("好"));
     }
 
     #[test]

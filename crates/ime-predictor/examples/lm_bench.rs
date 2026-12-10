@@ -142,6 +142,7 @@ fn main() {
                 candidates: r.cands.clone(),
                 costs: vec![],
                 want_prediction: false,
+                completion: None,
             };
             let t = Instant::now();
             let prod = predictor.run(&job).best.unwrap_or(0);
@@ -167,6 +168,7 @@ fn main() {
                 candidates: vec![String::new()],
                 costs: vec![],
                 want_prediction: true,
+                completion: None,
             };
             let t = Instant::now();
             let ghost = predictor.run(&job).ghost;

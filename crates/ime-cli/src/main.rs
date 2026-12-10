@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use ime_core::decoder::{Decoder, SegKind, Segment};
 use ime_core::keymap::{Keymap, ZhuyinKey};
+use ime_core::llm::CompletionHint;
 use ime_core::segment::{Span, segment};
 use ime_core::syllable::{Syllable, Tone};
 use ime_core::{
@@ -776,12 +777,23 @@ fn model_ghost(predictor: &mut ModelGhost, context: &str, typed: &str) -> Option
         candidates: vec![typed.to_string()],
         costs: vec![None],
         want_prediction: true,
+        completion: None,
     });
     res.ghost.map(|text| Ghost {
         text,
         breaks: res.ghost_breaks,
         kind: GhostKind::Model,
     })
+}
+
+#[cfg(feature = "llama")]
+fn confirm_completion(predictor: &mut ModelGhost, text: &str, hint: &CompletionHint) -> bool {
+    predictor.confirms_completion(text, hint)
+}
+
+#[cfg(not(feature = "llama"))]
+fn confirm_completion(never: &mut ModelGhost, _: &str, _: &CompletionHint) -> bool {
+    match *never {}
 }
 
 #[cfg(not(feature = "llama"))]
@@ -800,10 +812,11 @@ fn word_ghost(
     readings: &HashMap<String, Vec<Syllable>>,
     typed: &str,
     min_conf: f32,
+    confirm: &mut dyn FnMut(&str, &CompletionHint) -> Option<bool>,
 ) -> Option<Ghost> {
     use ime_core::Lexicon as _;
     let chars: Vec<char> = typed.chars().collect();
-    (1..=WORD_TAIL_CHARS.min(chars.len()))
+    let hint = (1..=WORD_TAIL_CHARS.min(chars.len()))
         .filter_map(|k| {
             let tail: String = chars[chars.len() - k..].iter().collect();
             let syls: Option<Vec<Syllable>> = tail
@@ -826,14 +839,16 @@ fn word_ghost(
                 .into_iter()
                 .find(|c| c.text.starts_with(&tail))?;
             let saved = best.extra as f32 * WORD_KEYS_PER_SYLLABLE - 1.0;
-            (best.conf >= min_conf && best.conf * saved > WORD_ATTENTION).then(|| {
-                let text: String = best.text.chars().skip(k).collect();
-                (best.conf, text)
+            (best.conf >= min_conf && best.conf * saved > WORD_ATTENTION).then(|| CompletionHint {
+                rest: best.text.chars().skip(k).collect(),
+                conf: best.conf,
             })
         })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, text)| Ghost {
-            text,
+        .max_by(|a, b| a.conf.total_cmp(&b.conf))?;
+    confirm(&format!("{context}{typed}"), &hint)
+        .unwrap_or(true)
+        .then(|| Ghost {
+            text: hint.rest,
             breaks: Vec::new(),
             kind: GhostKind::Word,
         })
@@ -914,19 +929,21 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
                     kind: GhostKind::Phrase,
                 });
             }
-            let word = || {
+            let word = |pred: &mut Option<ModelGhost>| {
                 let min = opts.complete?;
-                word_ghost(lex_now, &context, &readings, typed, min)
+                word_ghost(lex_now, &context, &readings, typed, min, &mut |t, h| {
+                    Some(confirm_completion(pred.as_mut()?, t, h))
+                })
             };
             if opts.complete_first
-                && let Some(g) = word()
+                && let Some(g) = word(&mut predictor)
             {
                 return Some(g);
             }
-            predictor
+            let from_model = predictor
                 .as_mut()
-                .and_then(|p| model_ghost(p, &context, typed))
-                .or_else(word)
+                .and_then(|p| model_ghost(p, &context, typed));
+            from_model.or_else(|| word(&mut predictor))
         });
         let total: usize = chars.iter().map(|&(_, k)| k).sum();
         rows.push_str(&format!("{saved}\t{total}\n"));
