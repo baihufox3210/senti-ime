@@ -410,7 +410,11 @@ pub fn segment(
             word.push(kj.ch);
             chars += 1;
             all_digit &= kj.ch.is_ascii_digit();
-            let zhuyin = if all_digit && toned[j + 1 - i] {
+            let space_next = raw
+                .get(j + 1)
+                .is_some_and(|nx| nx.ch == ' ' && nx.hint != LangHint::Zh);
+            let tone_one = space_next && toned[j + 2 - i] && !toned[j + 1 - i];
+            let zhuyin = if all_digit && (toned[j + 1 - i] || tone_one) {
                 costs.zhuyin_number
             } else {
                 0.0
@@ -419,10 +423,7 @@ pub fn segment(
 
             lat.relax(base, i, j + 1, cost, || SpanKind::English(word.clone()));
 
-            if raw
-                .get(j + 1)
-                .is_some_and(|nx| nx.ch == ' ' && nx.hint != LangHint::Zh)
-            {
+            if space_next {
                 let spaced = if all_digit { cost + costs.space } else { cost };
                 lat.relax(base, i, j + 2, spaced, || {
                     SpanKind::English(format!("{word} "))
@@ -591,6 +592,15 @@ mod tests {
         assert_eq!(run("28604"), vec!["ㄉㄚˊ", "ㄢˋ"]);
         for number in ["2024", "1984", "100", "3"] {
             assert_eq!(run(number), vec![number], "{number}");
+        }
+    }
+
+    #[test]
+    fn digits_followed_by_a_space_that_completes_a_syllable_are_zhuyin() {
+        let run = |k: &str| texts(&seg(&keys(k, LangHint::Auto), &none())).concat();
+        assert_eq!(run("535 2l4"), "ㄓˇㄓㄉㄠˋ");
+        for number in ["2024 ", "2020 ", "555 ", "100 ", "1818 ", "535"] {
+            assert_eq!(run(number), number, "{number}");
         }
     }
 
