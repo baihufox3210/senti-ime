@@ -642,7 +642,9 @@ impl LanguageModel for LlamaModel {
             let text = valid_utf8(&bytes);
             let trimmed = trim_prediction(text, max_chars);
             if trimmed.as_deref() != Some(text) && !text.trim().is_empty() {
-                out = trimmed.unwrap_or_default();
+                if trim_prediction(text, usize::MAX).as_deref() != Some(text) {
+                    out = trimmed.unwrap_or_default();
+                }
                 break;
             }
             out = text.to_string();
@@ -653,6 +655,22 @@ impl LanguageModel for LlamaModel {
         }
         self.clear_seq(SCRATCH);
         (!out.trim().is_empty()).then_some(out)
+    }
+
+    fn word_breaks(&mut self, text: &str) -> Vec<usize> {
+        let vocab = self.model.vocab();
+        let mut bytes = Vec::new();
+        let mut breaks = Vec::new();
+        for tok in vocab.tokenize(text.as_bytes(), false, false) {
+            bytes.extend(vocab.token_to_piece(tok, false, None));
+            if let Ok(done) = std::str::from_utf8(&bytes) {
+                breaks.push(done.chars().count());
+            }
+        }
+        let total = text.chars().count();
+        breaks.retain(|&b| b > 0 && b < total);
+        breaks.dedup();
+        breaks
     }
 
     fn name(&self) -> &str {
@@ -833,6 +851,14 @@ mod tests {
         let g = m.predict("今天天氣很好，我們一起去", 6, 0.0, &|| false);
         assert!(g.as_ref().is_some_and(|g| g.chars().count() <= 6), "{g:?}");
         println!("ghost = {g:?}");
+    }
+
+    #[test]
+    #[ignore = "需要 IME_LLAMA_MODEL 指向 GGUF 模型檔"]
+    fn real_model_breaks_text_into_words() {
+        let mut m = real_model();
+        assert_eq!(m.word_breaks("我們明天去吃飯"), vec![2, 4, 5]);
+        assert!(m.word_breaks("好").is_empty());
     }
 
     #[test]

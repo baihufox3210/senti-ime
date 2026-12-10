@@ -22,6 +22,7 @@ pub struct LlmResult {
     pub generation: u64,
     pub best: Option<usize>,
     pub ghost: Option<String>,
+    pub ghost_breaks: Vec<usize>,
 }
 
 impl LlmResult {
@@ -31,6 +32,7 @@ impl LlmResult {
             generation: job.generation,
             best: None,
             ghost: None,
+            ghost_breaks: Vec::new(),
         }
     }
 

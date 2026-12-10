@@ -75,6 +75,7 @@ Put the language model at `~/.local/share/senti-ime/models/model.gguf`. Use `sen
 | `←` `→` (in candidates) | Previous/next page; the top of the window shows "page a/b". `↑` `↓` move the highlight one by one |
 | `←` `→` `Home` `End` | Move the cursor by syllable (when candidates are closed) |
 | `→` (at the end) | Accept the gray hint |
+| `Shift` + `→` (at the end) | Accept only the next word of the gray hint; the rest stays shown |
 | `Backspace` `Delete` | Delete one character at a time for converted text, one key at a time for Zhuyin and English still being typed |
 | `Enter` | Commit |
 | `Esc` | Clear the whole input |

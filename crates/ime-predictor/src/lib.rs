@@ -23,6 +23,10 @@ pub trait LanguageModel: Send {
     ) -> Option<String>;
     fn name(&self) -> &str;
 
+    fn word_breaks(&mut self, _text: &str) -> Vec<usize> {
+        Vec::new()
+    }
+
     fn warm_up(&mut self) {}
 
     fn accelerated(&self) -> bool {
@@ -179,7 +183,10 @@ impl Predictor {
         self.work(job, stale, &|res| {
             let mut merged = merged.borrow_mut();
             match merged.as_mut() {
-                Some(m) => m.ghost = res.ghost,
+                Some(m) => {
+                    m.ghost = res.ghost;
+                    m.ghost_breaks = res.ghost_breaks;
+                }
                 None => *merged = Some(res),
             }
             true
@@ -206,7 +213,7 @@ impl Predictor {
         job: &LlmJob,
         best: Option<usize>,
         stale: &dyn Fn() -> bool,
-    ) -> Option<Option<String>> {
+    ) -> Option<Option<(String, Vec<usize>)>> {
         if !self.wants_ghost(job) {
             return Some(None);
         }
@@ -225,7 +232,11 @@ impl Predictor {
                 trim_prediction(&raw, self.cfg.ghost_max_chars)
             })
             .map(|g| g.trim_end().to_string())
-            .filter(|g| g.chars().any(char::is_alphanumeric));
+            .filter(|g| g.chars().any(char::is_alphanumeric))
+            .map(|g| {
+                let breaks = self.model.word_breaks(&g);
+                (g, breaks)
+            });
         (!stale()).then_some(ghost)
     }
 
@@ -234,10 +245,14 @@ impl Predictor {
         if stale() {
             return;
         }
-        let result = |best, ghost| LlmResult {
-            best,
-            ghost,
-            ..LlmResult::empty(job)
+        let result = |best, ghost: Option<(String, Vec<usize>)>| {
+            let (ghost, ghost_breaks) = ghost.map_or((None, Vec::new()), |(g, b)| (Some(g), b));
+            LlmResult {
+                best,
+                ghost,
+                ghost_breaks,
+                ..LlmResult::empty(job)
+            }
         };
         if !self.wants_ghost(job) {
             send(result(best, None));
@@ -568,6 +583,11 @@ mod tests {
             self.ghost.clone()
         }
 
+        fn word_breaks(&mut self, text: &str) -> Vec<usize> {
+            self.seen.lock().unwrap().push(format!("breaks:{text}"));
+            vec![2]
+        }
+
         fn name(&self) -> &str {
             "scripted"
         }
@@ -663,6 +683,12 @@ mod tests {
         let r = p.run(&j);
         assert_eq!(r.best, Some(1));
         assert_eq!(r.ghost.as_deref(), Some("適合出門"));
+        assert_eq!(r.ghost_breaks, vec![2]);
+        assert!(
+            seen.lock()
+                .unwrap()
+                .contains(&"breaks:適合出門".to_string())
+        );
         assert!(
             seen.lock()
                 .unwrap()

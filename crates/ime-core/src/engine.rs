@@ -140,6 +140,7 @@ struct CtxState {
     segments: Vec<Segment>,
     generation: u64,
     ghost: Option<String>,
+    ghost_breaks: Vec<usize>,
     cand: Option<CandMode>,
     context: ContextBuffer,
     last_auto: Option<AutoEdit>,
@@ -709,6 +710,17 @@ impl Engine {
         }
         let empty = s.raw.is_empty();
 
+        if empty && s.ghost.is_some() {
+            if key.named == NamedKey::Right {
+                return eat(self.accept_ghost(ctx, key.mods & mods::SHIFT != 0));
+            }
+            s.ghost = None;
+            let mut actions = self.render(ctx);
+            let r = self.key(ctx, key);
+            actions.extend(r.actions);
+            return Response { actions, ..r };
+        }
+
         if let Some(p) = s.ctrl_punct(&key) {
             s.cand = None;
             if empty {
@@ -788,8 +800,7 @@ impl Engine {
             NamedKey::Tab => return eat(self.toggle_lang(ctx)),
             NamedKey::Down => return eat(self.open_cands(ctx)),
             NamedKey::Right if s.at_end() && s.ghost.is_some() => {
-                let ghost = s.ghost.take();
-                return eat(self.commit(ctx, ghost));
+                return eat(self.accept_ghost(ctx, key.mods & mods::SHIFT != 0));
             }
             NamedKey::Left | NamedKey::Right | NamedKey::Home | NamedKey::End => {
                 s.cursor = match key.named {
@@ -1377,11 +1388,15 @@ impl Engine {
             }
         }
         if s.at_end()
-            && let Some(ghost) = res
-                .ghost
-                .map(|g| g.chars().filter(|c| !c.is_control()).collect::<String>())
-                .filter(|g| !g.is_empty())
+            && let Some(raw) = res.ghost
+            && let ghost = raw.chars().filter(|c| !c.is_control()).collect::<String>()
+            && !ghost.is_empty()
         {
+            s.ghost_breaks = if ghost == raw {
+                res.ghost_breaks
+            } else {
+                Vec::new()
+            };
             s.ghost = Some(ghost);
             changed = true;
         }
@@ -1476,6 +1491,39 @@ impl Engine {
         }
         acts.extend(self.render(ctx));
         acts
+    }
+
+    fn accept_ghost(&mut self, ctx: CtxId, one_word: bool) -> Vec<Action> {
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        let Some(ghost) = s.ghost.take() else {
+            return vec![];
+        };
+        let cut = if one_word {
+            s.ghost_breaks.first().copied()
+        } else {
+            None
+        };
+        let Some(cut) = cut.filter(|&c| c > 0 && c < ghost.chars().count()) else {
+            return self.commit(ctx, Some(ghost));
+        };
+        let at = ghost
+            .char_indices()
+            .nth(cut)
+            .map_or(ghost.len(), |(i, _)| i);
+        let rest = ghost[at..].to_string();
+        let breaks: Vec<usize> = s
+            .ghost_breaks
+            .iter()
+            .filter(|&&b| b > cut)
+            .map(|b| b - cut)
+            .collect();
+        let mut actions = self.commit(ctx, Some(ghost[..at].to_string()));
+        actions.retain(|a| matches!(a, Action::Commit(_)));
+        let s = self.ctxs.get_mut(&ctx).unwrap();
+        s.ghost = Some(rest);
+        s.ghost_breaks = breaks;
+        actions.extend(self.render(ctx));
+        actions
     }
 
     fn commit_prefix(&mut self, ctx: CtxId) -> Vec<Action> {
@@ -2081,6 +2129,82 @@ mod tests {
         assert!(e.apply_llm(ghost).is_some());
         assert_eq!(e.composition(CTX), "妳");
         assert_eq!(e.ctxs[&CTX].ghost.as_deref(), Some("好"));
+    }
+
+    fn with_ghost(e: &mut Engine, ghost: &str, breaks: Vec<usize>) {
+        type_str(e, "su3");
+        let job = last_job(e);
+        let res = LlmResult {
+            ghost: Some(ghost.into()),
+            ghost_breaks: breaks,
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
+    }
+
+    fn shift_right(e: &mut Engine) -> Response {
+        press(
+            e,
+            KeyEvent {
+                mods: mods::SHIFT,
+                ..KeyEvent::named(NamedKey::Right)
+            },
+        )
+    }
+
+    fn commits(r: &Response) -> Vec<&str> {
+        r.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Commit(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shift_right_accepts_the_ghost_one_word_at_a_time() {
+        let mut e = engine();
+        with_ghost(&mut e, "明天去吃飯", vec![2, 3]);
+        assert_eq!(commits(&shift_right(&mut e)), ["你明天"]);
+        assert_eq!(e.ghost(CTX).as_deref(), Some("去吃飯"));
+        assert_eq!(commits(&shift_right(&mut e)), ["去"]);
+        assert_eq!(e.ghost(CTX).as_deref(), Some("吃飯"));
+        assert_eq!(commits(&named(&mut e, NamedKey::Right)), ["吃飯"]);
+        assert_eq!(e.ghost(CTX), None);
+    }
+
+    #[test]
+    fn shift_right_without_breaks_accepts_the_whole_ghost() {
+        let mut e = engine();
+        with_ghost(&mut e, "明天", vec![]);
+        assert_eq!(commits(&shift_right(&mut e)), ["你明天"]);
+        assert_eq!(e.ghost(CTX), None);
+    }
+
+    #[test]
+    fn typing_after_a_partial_accept_drops_the_rest_of_the_ghost() {
+        let mut e = engine();
+        with_ghost(&mut e, "明天去", vec![2]);
+        shift_right(&mut e);
+        let r = press(&mut e, KeyEvent::char('s'));
+        assert!(r.handled);
+        assert_eq!(e.ghost(CTX), None);
+        assert!(
+            r.actions
+                .iter()
+                .any(|a| matches!(a, Action::Preedit { .. }))
+        );
+        assert_eq!(e.composition(CTX), "s");
+    }
+
+    #[test]
+    fn other_keys_after_a_partial_accept_still_reach_the_app() {
+        let mut e = engine();
+        with_ghost(&mut e, "明天去", vec![2]);
+        shift_right(&mut e);
+        assert!(!named(&mut e, NamedKey::Enter).handled);
+        assert_eq!(e.ghost(CTX), None);
     }
 
     #[test]
