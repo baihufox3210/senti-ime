@@ -67,7 +67,7 @@ impl Default for PredictorConfig {
             switch_margin: 5.0,
             min_switch_margin: 5.0,
             ghost_max_chars: 8,
-            ghost_min_prob: 0.3,
+            ghost_min_prob: 0.5,
             max_context_chars: 200,
             debounce: Duration::from_millis(100),
             gpu_debounce: Duration::from_millis(45),
