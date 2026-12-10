@@ -1,6 +1,7 @@
 mod config;
 
 use ime_core::llm::LlmResult;
+use ime_core::phrases::PhraseBook;
 use ime_core::privacy;
 use ime_core::segment::Costs;
 use ime_core::syllable::{Syllable, Tone};
@@ -695,9 +696,17 @@ fn refresh(shared: &Shared, base: &MemLexicon, rec: &mut Recorder) {
         log!("讀取被退回的自動更正失敗，暫不套用：{e}");
         HashMap::new()
     });
+    let phrases = rec.sentences().map_or_else(
+        |e| {
+            log!("讀取常用片語失敗，暫不套用：{e}");
+            PhraseBook::default()
+        },
+        |s| PhraseBook::new(&s),
+    );
     let mut engine = lock(&shared.engine);
     engine.set_lexicon(Arc::new(lex));
     engine.set_reverted_corrections(reverted);
+    engine.set_phrases(phrases);
 }
 
 fn history_worker(

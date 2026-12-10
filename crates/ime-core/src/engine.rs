@@ -4,6 +4,7 @@ use crate::english;
 use crate::keymap::Keymap;
 use crate::lexicon::{EnglishLexicon, Lexicon, bigram_after, bigram_before, context_tail};
 use crate::llm::{LlmJob, LlmResult};
+use crate::phrases::PhraseBook;
 use crate::privacy;
 use crate::punct;
 use crate::segment::{Costs, Span, SpanKind, segment};
@@ -494,6 +495,7 @@ pub struct Engine {
     effects: Vec<Effect>,
     tick: u64,
     reverted: HashMap<(String, String), u32>,
+    phrases: Arc<PhraseBook>,
 }
 
 struct Variant {
@@ -610,7 +612,12 @@ impl Engine {
             effects: vec![],
             tick: 0,
             reverted: HashMap::new(),
+            phrases: Arc::default(),
         }
+    }
+
+    pub fn set_phrases(&mut self, phrases: PhraseBook) {
+        self.phrases = Arc::new(phrases);
     }
 
     pub fn set_reverted_corrections(&mut self, reverted: HashMap<(String, String), u32>) {
@@ -1094,7 +1101,16 @@ impl Engine {
         s.ghost = None;
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
         if self.cfg.enable_llm && s.record() && !s.raw.is_empty() {
-            let job = Self::make_job(ctx, s, &*self.lex, &self.en, self.cfg.max_llm_candidates);
+            let mut job = Self::make_job(ctx, s, &*self.lex, &self.en, self.cfg.max_llm_candidates);
+            if job.want_prediction
+                && let Some(ghost) = self
+                    .phrases
+                    .predict(&format!("{}{}", job.context, job.candidates[0]))
+            {
+                s.ghost = Some(ghost);
+                s.ghost_breaks.clear();
+                job.want_prediction = false;
+            }
             self.effects.push(Effect::Llm(job));
         }
         self.render(ctx)
@@ -2205,6 +2221,16 @@ mod tests {
         shift_right(&mut e);
         assert!(!named(&mut e, NamedKey::Enter).handled);
         assert_eq!(e.ghost(CTX), None);
+    }
+
+    #[test]
+    fn a_phrase_the_user_types_often_is_shown_without_asking_the_model() {
+        let mut e = engine();
+        e.set_phrases(PhraseBook::new(&["你好嗎朋友"; 3]));
+        type_str(&mut e, "su3cl3");
+        assert_eq!(e.ghost(CTX).as_deref(), Some("嗎朋友"));
+        assert!(!last_job(&mut e).want_prediction);
+        assert_eq!(commits(&named(&mut e, NamedKey::Right)), ["你好嗎朋友"]);
     }
 
     #[test]

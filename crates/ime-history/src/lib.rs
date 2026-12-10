@@ -258,6 +258,7 @@ struct Counts {
     learned: HashMap<(String, String), u32>,
     manual: HashSet<(String, String)>,
     reverted: HashMap<(String, String), u32>,
+    sentences: Vec<String>,
 }
 
 impl Counts {
@@ -283,6 +284,7 @@ impl Counts {
                 *self.reverted.entry((to.clone(), from.clone())).or_default() += 1;
             }
             HistoryEvent::Committed { words, .. } => {
+                self.sentences.push(words.concat());
                 for w in words.iter().filter(|w| !w.is_empty()) {
                     *self.committed.entry(w.clone()).or_default() += weight;
                 }
@@ -378,6 +380,10 @@ impl Recorder {
             .iter()
             .map(|(pair, &n)| (pair.clone(), n.ln_1p() * scale))
             .collect())
+    }
+
+    pub fn sentences(&mut self) -> io::Result<Vec<String>> {
+        Ok(self.counts()?.sentences.clone())
     }
 
     pub fn reverted_corrections(&mut self) -> io::Result<HashMap<(String, String), u32>> {
@@ -1540,6 +1546,22 @@ mod tests {
             HistoryEvent::decode(&learn("王小明").encode(7)),
             Some((7, learn("王小明")))
         );
+    }
+
+    #[test]
+    fn committed_sentences_are_listed_in_order() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        for words in [vec!["你好"], vec!["明天", "見"]] {
+            let ev = HistoryEvent::Committed {
+                program: "kate".into(),
+                words: words.into_iter().map(String::from).collect(),
+            };
+            r.record(&ev, true).unwrap();
+        }
+        let want = vec!["你好".to_string(), "明天見".to_string()];
+        assert_eq!(r.sentences().unwrap(), want);
+        assert_eq!(recorder(&dir).sentences().unwrap(), want);
     }
 
     #[test]
