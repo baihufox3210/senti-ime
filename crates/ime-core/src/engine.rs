@@ -3,7 +3,7 @@ use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
 use crate::english;
 use crate::keymap::Keymap;
 use crate::lexicon::{EnglishLexicon, Lexicon, bigram_after, bigram_before, context_tail};
-use crate::llm::{LlmJob, LlmResult};
+use crate::llm::{CompletionHint, LlmJob, LlmResult};
 use crate::phrases::PhraseBook;
 use crate::privacy;
 use crate::punct;
@@ -115,7 +115,7 @@ const ABSORB_MARGIN: f32 = 4.0;
 const ABSORB_NBEST: usize = 16;
 const EN_VARIANTS_PER_WORD: usize = 3;
 const REVERTS_TO_BLOCK: u32 = 2;
-const WORD_COMPLETION_CONF: f32 = 0.35;
+const WORD_COMPLETION_CONF: f32 = 0.15;
 const WORD_KEYS_PER_SYLLABLE: f32 = 3.0;
 const WORD_ATTENTION: f32 = 0.5;
 const WORD_TAIL_SEGMENTS: usize = 3;
@@ -149,7 +149,6 @@ struct CtxState {
     generation: u64,
     ghost: Option<String>,
     ghost_breaks: Vec<usize>,
-    word_ghost: bool,
     cand: Option<CandMode>,
     context: ContextBuffer,
     last_auto: Option<AutoEdit>,
@@ -1135,7 +1134,7 @@ impl Engine {
         self.changed(ctx)
     }
 
-    fn word_completion(s: &CtxState, lex: &dyn Lexicon, min_conf: f32) -> Option<String> {
+    fn word_completion(s: &CtxState, lex: &dyn Lexicon, min_conf: f32) -> Option<CompletionHint> {
         if !s.at_end() {
             return None;
         }
@@ -1171,14 +1170,13 @@ impl Engine {
                 })
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, rest)| rest)
+            .map(|(conf, rest)| CompletionHint { rest, conf })
     }
 
     fn changed(&mut self, ctx: CtxId) -> Vec<Action> {
         let s = self.ctxs.get_mut(&ctx).unwrap();
         s.generation += 1;
         s.ghost = None;
-        s.word_ghost = false;
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
         if self.cfg.enable_llm && s.record() && !s.raw.is_empty() {
             let mut job = Self::make_job(ctx, s, &*self.lex, &self.en, self.cfg.max_llm_candidates);
@@ -1193,12 +1191,8 @@ impl Engine {
             }
             if job.want_prediction
                 && let Some(min) = self.cfg.word_completion
-                && let Some(rest) = Self::word_completion(s, &*self.lex, min)
             {
-                s.ghost = Some(rest);
-                s.ghost_breaks.clear();
-                s.word_ghost = true;
-                job.want_prediction = false;
+                job.completion = Self::word_completion(s, &*self.lex, min);
             }
             self.effects.push(Effect::Llm(job));
         }
@@ -1444,6 +1438,7 @@ impl Engine {
             want_prediction: s.at_end()
                 && s.text().chars().last().is_some_and(Self::is_han)
                 && !s.segments.last().is_some_and(|g| g.pending),
+            completion: None,
         }
     }
 
@@ -1511,12 +1506,6 @@ impl Engine {
             return None;
         }
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
-        if s.word_ghost
-            && let Some(min) = self.cfg.word_completion
-        {
-            s.ghost = Self::word_completion(s, &*self.lex, min);
-            s.ghost_breaks.clear();
-        }
         Some(self.render(res.ctx))
     }
 
@@ -1728,21 +1717,33 @@ mod tests {
         "謝\tㄒㄧㄝˋ\t100\n謝謝\tㄒㄧㄝˋ ㄒㄧㄝˋ\t300\n謝意\tㄒㄧㄝˋ ㄧˋ\t10\n";
 
     #[test]
-    fn half_typed_word_is_completed_as_a_ghost_without_asking_the_model() {
+    fn half_typed_word_is_offered_to_the_model_to_confirm_as_a_ghost() {
         let mut e = engine_with(LEX_COMPLETE, EngineConfig::default());
         type_str(&mut e, "vu,4");
-        assert_eq!(e.ghost(CTX).as_deref(), Some("謝"));
-        assert!(!last_job(&mut e).want_prediction);
+        assert_eq!(e.ghost(CTX), None);
+        let job = last_job(&mut e);
+        assert!(job.want_prediction);
+        let hint = job.completion.clone().expect("補全提示");
+        assert_eq!(hint.rest, "謝");
+        assert!(hint.conf > 0.5);
+
+        let res = LlmResult {
+            ghost: Some(hint.rest),
+            ..LlmResult::empty(&job)
+        };
+        assert!(e.apply_llm(res).is_some());
         let r = named(&mut e, NamedKey::Right);
         assert!(r.actions.contains(&Action::Commit("謝謝".into())));
     }
 
     #[test]
-    fn completion_is_left_to_the_model_when_unlikely_or_turned_off() {
+    fn unlikely_completions_and_a_disabled_setting_leave_no_hint() {
         let mut e = engine_with(LEX_COMPLETE, EngineConfig::default());
         type_str(&mut e, "vu,4vu,4");
         assert_eq!(e.ghost(CTX), None);
-        assert!(last_job(&mut e).want_prediction);
+        let job = last_job(&mut e);
+        assert!(job.want_prediction);
+        assert_eq!(job.completion, None);
 
         let off = EngineConfig {
             word_completion: None,
@@ -1750,8 +1751,9 @@ mod tests {
         };
         let mut e = engine_with(LEX_COMPLETE, off);
         type_str(&mut e, "vu,4");
-        assert_eq!(e.ghost(CTX), None);
-        assert!(last_job(&mut e).want_prediction);
+        let job = last_job(&mut e);
+        assert!(job.want_prediction);
+        assert_eq!(job.completion, None);
     }
 
     #[test]

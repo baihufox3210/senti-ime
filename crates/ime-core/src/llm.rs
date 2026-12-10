@@ -1,6 +1,12 @@
 use ime_protocol::CtxId;
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CompletionHint {
+    pub rest: String,
+    pub conf: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct LlmJob {
     pub ctx: CtxId,
     pub generation: u64,
@@ -8,6 +14,7 @@ pub struct LlmJob {
     pub candidates: Vec<String>,
     pub costs: Vec<Option<f32>>,
     pub want_prediction: bool,
+    pub completion: Option<CompletionHint>,
 }
 
 impl LlmJob {
@@ -67,6 +74,7 @@ mod tests {
             candidates: vec!["很好".into(), "很糟".into()],
             costs: vec![],
             want_prediction: true,
+            completion: None,
         }
     }
 

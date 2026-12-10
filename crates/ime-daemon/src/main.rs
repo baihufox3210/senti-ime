@@ -998,6 +998,7 @@ mod tests {
             candidates: vec![],
             costs: vec![],
             want_prediction: false,
+            completion: None,
         };
         assert!(to_event(Effect::Llm(job)).is_none());
     }
