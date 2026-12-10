@@ -69,7 +69,7 @@ impl Default for PredictorConfig {
             ghost_max_chars: 8,
             ghost_min_prob: 0.5,
             max_context_chars: 200,
-            debounce: Duration::from_millis(100),
+            debounce: Duration::from_millis(45),
             gpu_debounce: Duration::from_millis(45),
         }
     }
