@@ -35,7 +35,7 @@ const USAGE: &str = "\
                                  只印統計數字；--show 另外列出轉錯的句子（只輸出到終端機）；
                                  --first N 只用最早的 N 句（固定範圍才能公平比較模型）；
                                  --out 檔案 逐句寫入 1／0（不含內容），供 eval/bench/compare.py 做配對檢定
-  ime-cli ghost-replay [--no-phrases] [--no-model] [--first N] [--out 檔案]
+  ime-cli ghost-replay [--no-phrases] [--no-model] [--complete 信心門檻 [--complete-first]] [--first N] [--out 檔案]
                                  用自己的輸入紀錄評估幽靈文字：逐字以正確的前文與已打部分詢問，
                                  先查常用片語（只用該句之前的紀錄建立）再問語言模型；提示完全吻合就按右鍵，
                                  只有前幾個詞吻合就按 Shift+右鍵逐詞接受，只印統計；
@@ -53,8 +53,7 @@ const USAGE: &str = "\
   IME_SWITCH_MARGIN   覆寫語言模型切換門檻
   IME_GHOST_MIN_PROB  覆寫幽靈文字的機率門檻";
 
-const GHOST_USAGE: &str =
-    "用法：ime-cli ghost-replay [--no-phrases] [--no-model] [--first N] [--out 檔案]";
+const GHOST_USAGE: &str = "用法：ime-cli ghost-replay [--no-phrases] [--no-model] [--complete 信心門檻 [--complete-first]] [--first N] [--out 檔案]";
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
@@ -665,7 +664,15 @@ fn replay(ime: &Ime, opts: ReplayOpts) -> CliResult<ExitCode> {
 struct Ghost {
     text: String,
     breaks: Vec<usize>,
-    phrase: bool,
+    kind: GhostKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GhostKind {
+    Phrase,
+    Word,
+    #[cfg_attr(not(feature = "llama"), allow(dead_code))]
+    Model,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -686,6 +693,7 @@ struct GhostTally {
     asked: usize,
     presses: usize,
     phrase: GhostSource,
+    word: GhostSource,
     model: GhostSource,
 }
 
@@ -713,10 +721,10 @@ impl GhostTally {
                 .zip(&want[i..])
                 .take_while(|(a, (b, _))| *a == b)
                 .count();
-            let src = if ghost.phrase {
-                &mut self.phrase
-            } else {
-                &mut self.model
+            let src = match ghost.kind {
+                GhostKind::Phrase => &mut self.phrase,
+                GhostKind::Word => &mut self.word,
+                GhostKind::Model => &mut self.model,
             };
             src.shown += 1;
             src.first += usize::from(m > 0);
@@ -748,6 +756,8 @@ impl GhostTally {
 struct GhostOpts {
     phrases: bool,
     model: bool,
+    complete: Option<f32>,
+    complete_first: bool,
     first: Option<usize>,
     out: Option<String>,
 }
@@ -770,13 +780,64 @@ fn model_ghost(predictor: &mut ModelGhost, context: &str, typed: &str) -> Option
     res.ghost.map(|text| Ghost {
         text,
         breaks: res.ghost_breaks,
-        phrase: false,
+        kind: GhostKind::Model,
     })
 }
 
 #[cfg(not(feature = "llama"))]
 fn model_ghost(never: &mut ModelGhost, _: &str, _: &str) -> Option<Ghost> {
     match *never {}
+}
+
+/// The daemon's `BOOST_SCALE`: how much a word typed before counts toward typing it again.
+const PERSONAL_BOOST: f32 = 0.5;
+const WORD_KEYS_PER_SYLLABLE: f32 = 3.0;
+const WORD_ATTENTION: f32 = 0.5;
+const WORD_TAIL_CHARS: usize = 3;
+
+fn word_ghost(
+    lex: &MemLexicon,
+    context: &str,
+    readings: &HashMap<String, Vec<Syllable>>,
+    typed: &str,
+    min_conf: f32,
+) -> Option<Ghost> {
+    use ime_core::Lexicon as _;
+    let chars: Vec<char> = typed.chars().collect();
+    (1..=WORD_TAIL_CHARS.min(chars.len()))
+        .filter_map(|k| {
+            let tail: String = chars[chars.len() - k..].iter().collect();
+            let syls: Option<Vec<Syllable>> = tail
+                .chars()
+                .map(|c| {
+                    readings
+                        .get(&c.to_string())
+                        .and_then(|r| r.first().copied())
+                })
+                .collect();
+            let best = lex
+                .completions(
+                    &syls?,
+                    &format!(
+                        "{context}{}",
+                        chars[..chars.len() - k].iter().collect::<String>()
+                    ),
+                    8,
+                )
+                .into_iter()
+                .find(|c| c.text.starts_with(&tail))?;
+            let saved = best.extra as f32 * WORD_KEYS_PER_SYLLABLE - 1.0;
+            (best.conf >= min_conf && best.conf * saved > WORD_ATTENTION).then(|| {
+                let text: String = best.text.chars().skip(k).collect();
+                (best.conf, text)
+            })
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, text)| Ghost {
+            text,
+            breaks: Vec::new(),
+            kind: GhostKind::Word,
+        })
 }
 
 fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
@@ -787,8 +848,8 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
                 .into(),
         );
     }
-    if !opts.phrases && !opts.model {
-        return Err("--no-phrases 和 --no-model 不能同時使用".into());
+    if !opts.phrases && !opts.model && opts.complete.is_none() {
+        return Err("--no-phrases 和 --no-model 不能同時使用（除非加 --complete）".into());
     }
     let events = open_history()?.events()?;
     let readings = ime.lex.word_readings();
@@ -804,6 +865,7 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
     let mut skipped = 0usize;
     let mut rows = String::new();
     let mut seen: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, f32> = HashMap::new();
     let mut last: HashMap<String, (u64, String)> = HashMap::new();
     let started = std::time::Instant::now();
 
@@ -812,6 +874,20 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
             continue;
         };
         let want = words.concat();
+        let personal = {
+            (!counts.is_empty()).then(|| {
+                ime.lex.with_boost(
+                    counts
+                        .iter()
+                        .map(|(w, &n): (&String, &f32)| (w.clone(), n.ln_1p() * PERSONAL_BOOST))
+                        .collect(),
+                )
+            })
+        };
+        let lex_now: &MemLexicon = personal.as_ref().unwrap_or(&ime.lex);
+        for w in &words {
+            *counts.entry(w.clone()).or_default() += 1.0;
+        }
         let book = if opts.phrases {
             PhraseBook::new(&seen)
         } else {
@@ -836,10 +912,22 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
                 return Some(Ghost {
                     text,
                     breaks: Vec::new(),
-                    phrase: true,
+                    kind: GhostKind::Phrase,
                 });
             }
-            model_ghost(predictor.as_mut()?, &context, typed)
+            let word = || {
+                let min = opts.complete?;
+                word_ghost(lex_now, &context, &readings, typed, min)
+            };
+            if opts.complete_first
+                && let Some(g) = word()
+            {
+                return Some(g);
+            }
+            predictor
+                .as_mut()
+                .and_then(|p| model_ghost(p, &context, typed))
+                .or_else(word)
         });
         let total: usize = chars.iter().map(|&(_, k)| k).sum();
         rows.push_str(&format!("{saved}\t{total}\n"));
@@ -884,6 +972,7 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
     for (label, src, on) in [
         ("常用片語", &t.phrase, opts.phrases),
         ("語言模型", &t.model, opts.model),
+        ("詞中補全", &t.word, opts.complete.is_some()),
     ] {
         if !on {
             continue;
@@ -904,9 +993,9 @@ fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
             pct(useless, t.chars)
         )?;
     }
-    let saved_chars = t.phrase.saved_chars + t.model.saved_chars;
-    let saved_keys = t.phrase.saved_keys + t.model.saved_keys;
-    let useless: usize = [&t.phrase, &t.model]
+    let saved_chars = t.phrase.saved_chars + t.word.saved_chars + t.model.saved_chars;
+    let saved_keys = t.phrase.saved_keys + t.word.saved_keys + t.model.saved_keys;
+    let useless: usize = [&t.phrase, &t.word, &t.model]
         .iter()
         .map(|s| s.shown - s.exact - s.partial)
         .sum();
@@ -1101,13 +1190,20 @@ fn run() -> CliResult<ExitCode> {
             )
         }
         "ghost-replay" => {
-            let known = ["--no-phrases", "--no-model", "--first", "--out"];
+            let known = [
+                "--no-phrases",
+                "--no-model",
+                "--complete",
+                "--complete-first",
+                "--first",
+                "--out",
+            ];
             let mut skip = false;
             for a in rest {
                 if std::mem::take(&mut skip) {
                     continue;
                 }
-                skip = a == "--first" || a == "--out";
+                skip = a == "--first" || a == "--out" || a == "--complete";
                 if !known.contains(&a.as_str()) {
                     return Err(GHOST_USAGE.into());
                 }
@@ -1117,6 +1213,10 @@ fn run() -> CliResult<ExitCode> {
                 GhostOpts {
                     phrases: !rest.iter().any(|a| a == "--no-phrases"),
                     model: !rest.iter().any(|a| a == "--no-model"),
+                    complete: flag_value(rest, "--complete")?
+                        .map(|v| v.parse::<f32>().map_err(|_| GHOST_USAGE))
+                        .transpose()?,
+                    complete_first: rest.iter().any(|a| a == "--complete-first"),
                     first: count_flag(rest, "--first")?,
                     out: flag_value(rest, "--out")?.map(str::to_string),
                 },
@@ -1173,7 +1273,11 @@ mod tests {
         Some(Ghost {
             text: text.into(),
             breaks: breaks.to_vec(),
-            phrase,
+            kind: if phrase {
+                GhostKind::Phrase
+            } else {
+                GhostKind::Model
+            },
         })
     }
 
@@ -1208,6 +1312,7 @@ mod tests {
                     saved_chars: 2,
                     saved_keys: 5,
                 },
+                word: GhostSource::default(),
                 model: GhostSource {
                     shown: 3,
                     exact: 0,

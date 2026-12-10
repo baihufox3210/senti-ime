@@ -26,6 +26,7 @@ pub struct EngineConfig {
     pub page_size: usize,
     pub max_contexts: usize,
     pub decode: DecodeConfig,
+    pub word_completion: Option<f32>,
 }
 
 impl Default for EngineConfig {
@@ -38,6 +39,7 @@ impl Default for EngineConfig {
             max_llm_candidates: 7,
             page_size: 9,
             max_contexts: 256,
+            word_completion: Some(WORD_COMPLETION_CONF),
             decode: DecodeConfig {
                 segment_penalty: 1.0,
                 ..DecodeConfig::default()
@@ -113,6 +115,13 @@ const ABSORB_MARGIN: f32 = 4.0;
 const ABSORB_NBEST: usize = 16;
 const EN_VARIANTS_PER_WORD: usize = 3;
 const REVERTS_TO_BLOCK: u32 = 2;
+/// A half-typed word is completed as a ghost when its likeliest longer word holds this share of
+/// everything the typed syllables can become, and the keys it saves are worth a glance (a
+/// syllable is about three keys; the glance costs `WORD_ATTENTION`).
+const WORD_COMPLETION_CONF: f32 = 0.35;
+const WORD_KEYS_PER_SYLLABLE: f32 = 3.0;
+const WORD_ATTENTION: f32 = 0.5;
+const WORD_TAIL_SEGMENTS: usize = 3;
 
 fn rejected(reverted: &HashMap<(String, String), u32>, original: &str, corrected: &str) -> bool {
     reverted
@@ -143,6 +152,7 @@ struct CtxState {
     generation: u64,
     ghost: Option<String>,
     ghost_breaks: Vec<usize>,
+    word_ghost: bool,
     cand: Option<CandMode>,
     context: ContextBuffer,
     last_auto: Option<AutoEdit>,
@@ -1128,10 +1138,52 @@ impl Engine {
         self.changed(ctx)
     }
 
+    /// The rest of the word the last typed syllables are probably heading for, as long as the
+    /// characters already shown are the ones that word starts with.
+    fn word_completion(s: &CtxState, lex: &dyn Lexicon, min_conf: f32) -> Option<String> {
+        if !s.at_end() {
+            return None;
+        }
+        (1..=WORD_TAIL_SEGMENTS.min(s.segments.len()))
+            .filter_map(|k| {
+                let tail = &s.segments[s.segments.len() - k..];
+                if tail.iter().any(|g| g.kind != SegKind::Zh) {
+                    return None;
+                }
+                let syls: Vec<_> = tail
+                    .iter()
+                    .flat_map(|g| g.syllables.iter().copied())
+                    .collect();
+                let shown: String = tail.iter().map(|g| s.seg_text(g)).collect();
+                if syls.is_empty() || shown.chars().count() != syls.len() {
+                    return None;
+                }
+                let before: String = s.context.text().to_string()
+                    + &s.segments[..s.segments.len() - k]
+                        .iter()
+                        .map(|g| s.seg_text(g))
+                        .collect::<String>();
+                let best = lex
+                    .completions(&syls, &before, 8)
+                    .into_iter()
+                    .find(|c| c.text.starts_with(&shown))?;
+                let saved = best.extra as f32 * WORD_KEYS_PER_SYLLABLE - 1.0;
+                (best.conf >= min_conf && best.conf * saved > WORD_ATTENTION).then(|| {
+                    (
+                        best.conf,
+                        best.text.chars().skip(syls.len()).collect::<String>(),
+                    )
+                })
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, rest)| rest)
+    }
+
     fn changed(&mut self, ctx: CtxId) -> Vec<Action> {
         let s = self.ctxs.get_mut(&ctx).unwrap();
         s.generation += 1;
         s.ghost = None;
+        s.word_ghost = false;
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
         if self.cfg.enable_llm && s.record() && !s.raw.is_empty() {
             let mut job = Self::make_job(ctx, s, &*self.lex, &self.en, self.cfg.max_llm_candidates);
@@ -1142,6 +1194,15 @@ impl Engine {
             {
                 s.ghost = Some(ghost);
                 s.ghost_breaks.clear();
+                job.want_prediction = false;
+            }
+            if job.want_prediction
+                && let Some(min) = self.cfg.word_completion
+                && let Some(rest) = Self::word_completion(s, &*self.lex, min)
+            {
+                s.ghost = Some(rest);
+                s.ghost_breaks.clear();
+                s.word_ghost = true;
                 job.want_prediction = false;
             }
             self.effects.push(Effect::Llm(job));
@@ -1455,6 +1516,12 @@ impl Engine {
             return None;
         }
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
+        if s.word_ghost
+            && let Some(min) = self.cfg.word_completion
+        {
+            s.ghost = Self::word_completion(s, &*self.lex, min);
+            s.ghost_breaks.clear();
+        }
         Some(self.render(res.ctx))
     }
 
@@ -1653,7 +1720,62 @@ mod tests {
     }
 
     fn engine() -> Engine {
-        engine_with(LEX, EngineConfig::default())
+        engine_with(
+            LEX,
+            EngineConfig {
+                word_completion: None,
+                ..EngineConfig::default()
+            },
+        )
+    }
+
+    const LEX_COMPLETE: &str =
+        "謝\tㄒㄧㄝˋ\t100\n謝謝\tㄒㄧㄝˋ ㄒㄧㄝˋ\t300\n謝意\tㄒㄧㄝˋ ㄧˋ\t10\n";
+
+    #[test]
+    fn half_typed_word_is_completed_as_a_ghost_without_asking_the_model() {
+        let mut e = engine_with(LEX_COMPLETE, EngineConfig::default());
+        type_str(&mut e, "vu,4");
+        assert_eq!(e.ghost(CTX).as_deref(), Some("謝"));
+        assert!(!last_job(&mut e).want_prediction);
+        let r = named(&mut e, NamedKey::Right);
+        assert!(r.actions.contains(&Action::Commit("謝謝".into())));
+    }
+
+    #[test]
+    fn completion_is_left_to_the_model_when_unlikely_or_turned_off() {
+        let mut e = engine_with(LEX_COMPLETE, EngineConfig::default());
+        type_str(&mut e, "vu,4vu,4");
+        assert_eq!(e.ghost(CTX), None);
+        assert!(last_job(&mut e).want_prediction);
+
+        let off = EngineConfig {
+            word_completion: None,
+            ..EngineConfig::default()
+        };
+        let mut e = engine_with(LEX_COMPLETE, off);
+        type_str(&mut e, "vu,4");
+        assert_eq!(e.ghost(CTX), None);
+        assert!(last_job(&mut e).want_prediction);
+    }
+
+    #[test]
+    fn completion_follows_a_correction_by_the_model() {
+        let lex = "謝\tㄒㄧㄝˋ\t100\n瀉\tㄒㄧㄝˋ\t60\n謝謝\tㄒㄧㄝˋ ㄒㄧㄝˋ\t300\n瀉瀉\tㄒㄧㄝˋ ㄒㄧㄝˋ\t1\n";
+        let mut e = engine_with(lex, EngineConfig::default());
+        type_str(&mut e, "vu,4");
+        let job = last_job(&mut e);
+        let alt = job
+            .candidates
+            .iter()
+            .position(|c| c == "瀉")
+            .expect("瀉 在候選裡");
+        let res = LlmResult {
+            best: Some(alt),
+            ..LlmResult::empty(&job)
+        };
+        e.apply_llm(res);
+        assert_eq!(e.ghost(CTX), None);
     }
 
     const EN: &str =
