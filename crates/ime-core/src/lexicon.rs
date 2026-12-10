@@ -12,6 +12,7 @@ const COMMON_CHAR_FREQ: f64 = 100.0;
 const CHAR_PRIOR_WEIGHT: f32 = 0.05;
 const CHAR_PRIOR_CAP: f32 = 4.0;
 const CONTEXT_WORD_CHARS: usize = 4;
+const COMPLETION_CONTEXT_WEIGHT: f32 = 0.6;
 const FREQ_ERR: &str = "頻率必須是大於 0 的有限數字";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +145,17 @@ pub trait Lexicon: Send + Sync {
     fn bigram(&self, _prev: &str, _next: &str) -> f32 {
         0.0
     }
+
+    fn completions(&self, _typed: &[Syllable], _before: &str, _n: usize) -> Vec<Completion> {
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Completion {
+    pub text: String,
+    pub extra: usize,
+    pub conf: f32,
 }
 
 pub fn context_tail(text: &str) -> &str {
@@ -275,6 +287,17 @@ impl Index {
 
     fn sounding(&self, base: &[Syllable]) -> &[(Syllables, Vec<Entry>)] {
         self.words.get(base).map_or(&[], Vec::as_slice)
+    }
+
+    fn longer<'a>(
+        &'a self,
+        base: &'a [Syllable],
+    ) -> impl Iterator<Item = &'a (Syllables, Vec<Entry>)> {
+        self.words
+            .range::<[Syllable], _>((Bound::Included(base), Bound::Unbounded))
+            .take_while(move |(k, _)| k.starts_with(base))
+            .flat_map(|(_, group)| group.iter())
+            .filter(move |(k, _)| k.len() > base.len())
     }
 
     fn has_prefix(&self, base: &[Syllable]) -> bool {
@@ -529,6 +552,50 @@ impl Lexicon for MemLexicon {
         self.common.contains(syl)
     }
 
+    fn completions(&self, typed: &[Syllable], before: &str, n: usize) -> Vec<Completion> {
+        if typed.is_empty() {
+            return Vec::new();
+        }
+        let base = toneless(typed);
+        let mut best: HashMap<&str, (f32, usize)> = HashMap::new();
+        for index in [&*self.index, &*self.user] {
+            for (key, entries) in index.longer(&base) {
+                let Some(penalty) = self.tone_penalty(typed, key) else {
+                    continue;
+                };
+                let mut costs: HashMap<&str, f32> = HashMap::new();
+                self.accumulate(entries, penalty, &mut costs);
+                for (text, cost) in costs {
+                    if text.chars().count() == key.len()
+                        && best.get(text).is_none_or(|&(c, _)| cost < c)
+                    {
+                        best.insert(text, (cost, key.len() - typed.len()));
+                    }
+                }
+            }
+        }
+        let mass = |text: &str, cost: f32| {
+            f64::from(COMPLETION_CONTEXT_WEIGHT * bigram_after(self, before, text) - cost).exp()
+        };
+        let exact: f64 = self
+            .lookup(typed)
+            .iter()
+            .map(|e| mass(&e.text, e.cost))
+            .sum();
+        let total = exact + best.iter().map(|(t, &(c, _))| mass(t, c)).sum::<f64>();
+        let mut out: Vec<Completion> = best
+            .into_iter()
+            .map(|(text, (cost, extra))| Completion {
+                text: text.to_string(),
+                extra,
+                conf: (mass(text, cost) / total) as f32,
+            })
+            .collect();
+        out.sort_by(|a, b| b.conf.total_cmp(&a.conf).then_with(|| a.text.cmp(&b.text)));
+        out.truncate(n);
+        out
+    }
+
     fn bigram(&self, prev: &str, next: &str) -> f32 {
         let user = self
             .bigrams
@@ -692,6 +759,22 @@ mod tests {
 
     fn texts(v: &[Entry]) -> Vec<&str> {
         v.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn completions_extend_the_typed_syllables_and_report_their_share() {
+        let lex = MemLexicon::from_tsv(
+            "謝\tㄒㄧㄝˋ\t100\n謝謝\tㄒㄧㄝˋ ㄒㄧㄝˋ\t300\n謝意\tㄒㄧㄝˋ ㄧˋ\t100\n謝謝你\tㄒㄧㄝˋ ㄒㄧㄝˋ ㄋㄧˇ\t0.001\n",
+        )
+        .unwrap();
+        let typed = syls("ㄒㄧㄝˋ");
+        let got = lex.completions(&typed, "", 5);
+        assert_eq!(got[0].text, "謝謝");
+        assert_eq!(got[0].extra, 1);
+        assert!((got[0].conf - 0.6).abs() < 0.01, "{}", got[0].conf);
+        assert_eq!(got[1].text, "謝意");
+        assert!(lex.completions(&syls("ㄧˋ"), "", 5).is_empty());
+        assert!(lex.completions(&[], "", 5).is_empty());
     }
 
     #[test]
