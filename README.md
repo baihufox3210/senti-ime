@@ -16,7 +16,7 @@ A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the D
 - **Mixed typing**: typing `hello su3cl3` gives "hello 你好". The engine decides which keys are English words and which are Zhuyin.
 - **Whole-sentence conversion**: picks the most fluent sentence from word frequencies and context, and remembers the characters you choose.
 - **Context-aware candidates** (no language model needed): the candidate list is ordered by the words around the one you are fixing, including text already in the document, and by what you chose recently. Homophones with the same dictionary frequency (在/再) are told apart by how many dictionary words use each character. Recent choices count more than old ones (the weight halves every 60 days).
-- **Language model assistance** (optional): runs a GGUF model locally through llama.cpp (on the GPU through Vulkan when available, otherwise on the CPU) to refine character choices, and shows a gray ghost-text hint after the cursor for what you may type next. A hint appears only when the model is confident enough. Phrases you have typed at least three times the same way are suggested straight from your own history, without waiting for the model. Pressing Backspace on an automatic fix twice for the same change stops that fix from being made again.
+- **Language model assistance** (optional): runs a GGUF model locally through llama.cpp (on the CPU; a Vulkan GPU build is optional) to refine character choices, and shows a gray ghost-text hint after the cursor for what you may type next. A hint appears only when the model is confident enough. Phrases you have typed at least three times the same way are suggested straight from your own history, without waiting for the model. Pressing Backspace on an automatic fix twice for the same change stops that fix from being made again.
 - **English candidates**: ships with a frequency-ranked word list of about 47,000 words. Press `↓` on an English word to list spelling fixes (teh → the), inflections (go → went) and completions (hel → hello).
 - **Context-aware English**: finished English words are passed to the language model, which fixes inflections and commonly confused words from context, for example "I go to school yesterday" → went and "their is a cat" → there. Press Backspace to undo. Sentence starts and `i` are capitalized automatically.
 - **Full-width punctuation**: like Microsoft Zhuyin, use `Ctrl` plus a punctuation key (`Ctrl` `Shift` for symbols that need Shift). Plain punctuation keys stay half-width.
@@ -48,14 +48,14 @@ cd senti-ime/dist/arch
 makepkg -si
 ```
 
-The package contains the daemon (with llama.cpp and Vulkan GPU support), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model senti-ime-v2-0.26B Q4_K_M (about 170 MB, CC-BY-NC-SA-4.0, non-commercial use only). Every download is pinned to a fixed version and verified by SHA-256.
+The package contains the daemon (with llama.cpp, running on the CPU), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model senti-ime-v2-0.26B Q4_K_M (about 170 MB, CC-BY-NC-SA-4.0, non-commercial use only). Every download is pinned to a fixed version and verified by SHA-256.
 
 ### Manual installation
 
-Requires Rust (stable), CMake, clang, the Vulkan headers and `glslc` (shaderc; for GPU support), the fcitx5 development files, Qt 6.5 or newer (Qt Quick Controls, only for the personal dictionary manager) and Python 3.
+Requires Rust (stable), CMake, clang, the fcitx5 development files, Qt 6.5 or newer (Qt Quick Controls, only for the personal dictionary manager) and Python 3.
 
 ```sh
-cargo build --release --locked -p ime-daemon --features vulkan
+cargo build --release --locked -p ime-daemon --features llama
 sudo install -Dm755 target/release/senti-ime-daemon /usr/bin/senti-ime-daemon
 
 cmake -S shells/fcitx5 -B build/fcitx5 -DCMAKE_INSTALL_PREFIX=/usr

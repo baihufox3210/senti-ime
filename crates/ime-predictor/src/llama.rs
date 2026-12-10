@@ -33,7 +33,7 @@ impl LlamaConfig {
         LlamaConfig {
             model_path: model_path.into(),
             n_ctx: 512,
-            n_threads: 2,
+            n_threads: 4,
             n_gpu_layers: if cfg!(feature = "vulkan") {
                 u32::MAX
             } else {

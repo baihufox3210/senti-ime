@@ -5,9 +5,8 @@ pkgdesc='Chinese-English zhuyin input method for fcitx5 with an on-device langua
 arch=('x86_64')
 url='https://github.com/baihufox3210/senti-ime'
 license=('MIT' 'LGPL-2.1-or-later' 'CC-BY-SA-4.0' 'CC-BY-NC-SA-4.0')
-depends=('fcitx5' 'gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'vulkan-icd-loader')
-makedepends=('cargo' 'clang' 'cmake' 'python' 'shaderc' 'spirv-headers' 'vulkan-headers')
-optdepends=('vulkan-driver: run the language model on the GPU')
+depends=('fcitx5' 'gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative')
+makedepends=('cargo' 'clang' 'cmake' 'python')
 options=('!lto' '!debug' '!strip')
 install=senti-ime.install
 
@@ -33,7 +32,7 @@ _root=$(realpath "$startdir/../..")
 build() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --locked -p ime-daemon --features vulkan
+  cargo build --release --locked -p ime-daemon --features llama
   cmake -B "$srcdir/build-fcitx5" -S shells/fcitx5 \
     -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
   cmake --build "$srcdir/build-fcitx5"
