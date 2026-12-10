@@ -106,6 +106,7 @@ const LEARN_MAX_CHARS: usize = 6;
 const EN_LLM_VARIANTS: usize = 6;
 const NBEST_PER_CANDIDATE: usize = 8;
 const REPEAT_COST: f32 = 4.0;
+const TIE_COST: f32 = 0.5;
 /// How much costlier keeping an absorbed model edit may be than the free reading before it is
 /// dropped, and how many decoder paths are searched for a reading that keeps it.
 const ABSORB_MARGIN: f32 = 4.0;
@@ -545,6 +546,11 @@ fn diverse(base: &Sentence, pool: &[Sentence], slots: usize) -> Vec<usize> {
                         seen.push((span, 0));
                         0
                     }
+                };
+                let rank = if cand.cost - base.cost <= TIE_COST {
+                    0
+                } else {
+                    rank
                 };
                 ranked.push((cand.cost + rank as f32 * REPEAT_COST, i));
             }
@@ -2351,6 +2357,42 @@ mod tests {
             ]
         );
         assert!(diverse(&base, &sentences, 0).is_empty());
+    }
+
+    #[test]
+    fn tied_readings_at_one_spot_all_reach_the_model() {
+        let words = |w: &[&str]| -> Vec<usize> { char_bounds(w.iter().copied()) };
+        let pool = [
+            ("一共是250原", words(&["一共是", "250", "原"]), 24.68),
+            ("一共是250園", words(&["一共是", "250", "園"]), 24.69),
+            ("一共是250元", words(&["一共是", "250", "元"]), 24.69),
+            ("一共是250源", words(&["一共是", "250", "源"]), 26.54),
+            ("一共識250員", words(&["一", "共識", "250", "員"]), 27.90),
+            ("一共事250員", words(&["一", "共事", "250", "員"]), 27.90),
+            ("一共識250原", words(&["一", "共識", "250", "原"]), 27.95),
+        ];
+        let sentences: Vec<Sentence> = pool
+            .iter()
+            .map(|(text, bounds, cost)| Sentence {
+                text,
+                bounds,
+                cost: *cost,
+            })
+            .collect();
+        let bounds = words(&["一共是", "250", "員"]);
+        let base = Sentence {
+            text: "一共是250員",
+            bounds: &bounds,
+            cost: 24.63,
+        };
+        let picked: Vec<&str> = diverse(&base, &sentences, 4)
+            .into_iter()
+            .map(|i| pool[i].0)
+            .collect();
+        assert_eq!(
+            picked,
+            ["一共是250原", "一共是250園", "一共是250元", "一共識250原"]
+        );
     }
 
     #[test]
