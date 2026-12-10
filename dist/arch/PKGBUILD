@@ -16,6 +16,7 @@ _freqwords=525f9b560de45753a5ea01069454e72e9aa541c6
 _model_rev=4bc4ea98f2ab6f974f117e6a0219be5a5fd110d5
 _model=senti-ime-v2-0.26B-Q4_K_M
 _bigram=19214bc
+_bigram_min=3
 source=("tsi-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/tsi.csv"
         "word-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/word.csv"
         "en_50k-${_freqwords:0:7}.txt::https://raw.githubusercontent.com/hermitdave/FrequencyWords/$_freqwords/content/2018/en/en_50k.txt"
@@ -42,6 +43,7 @@ build() {
   python3 -I scripts/convert_chewing.py \
     "$srcdir/tsi-$_chewing.csv" "$srcdir/word-$_chewing.csv" >"$srcdir/lexicon.tsv"
   python3 -I scripts/convert_english.py "$srcdir/en_50k-${_freqwords:0:7}.txt" >"$srcdir/english.txt"
+  awk -F'\t' -v min="$_bigram_min" '/^#/ || $3 >= min' "$srcdir/bigram-$_bigram.tsv" >"$srcdir/bigram.tsv"
 }
 
 check() {
@@ -59,7 +61,7 @@ package() {
     "$pkgdir/usr/lib/systemd/user/senti-ime-daemon.service"
   install -Dm644 "$srcdir/lexicon.tsv" "$pkgdir/usr/share/senti-ime/lexicon.tsv"
   install -Dm644 "$srcdir/english.txt" "$pkgdir/usr/share/senti-ime/english.txt"
-  install -Dm644 "$srcdir/bigram-$_bigram.tsv" "$pkgdir/usr/share/senti-ime/bigram.tsv"
+  install -Dm644 "$srcdir/bigram.tsv" "$pkgdir/usr/share/senti-ime/bigram.tsv"
   install -Dm644 "$srcdir/$_model-${_model_rev:0:7}.gguf" \
     "$pkgdir/usr/share/senti-ime/models/model.gguf"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
