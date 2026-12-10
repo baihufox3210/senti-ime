@@ -7,6 +7,7 @@ After=graphical-session.target
 [Service]
 Type=simple
 ExecStartPre=+/usr/bin/mkdir -p -m 700 %h/.local/share/senti-ime %h/.config/senti-ime
+Environment=GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
 ExecStart=/usr/bin/senti-ime-daemon
 Restart=on-failure
 RestartSec=2
