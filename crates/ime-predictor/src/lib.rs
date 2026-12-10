@@ -54,6 +54,7 @@ impl LanguageModel for NullModel {
 pub struct PredictorConfig {
     pub switch_margin: f32,
     pub min_switch_margin: f32,
+    pub cost_weight: f32,
     pub ghost_max_chars: usize,
     pub ghost_min_prob: f32,
     pub completion_weight: f32,
@@ -66,8 +67,9 @@ pub struct PredictorConfig {
 impl Default for PredictorConfig {
     fn default() -> Self {
         PredictorConfig {
-            switch_margin: 5.0,
-            min_switch_margin: 5.0,
+            switch_margin: 4.0,
+            min_switch_margin: 4.0,
+            cost_weight: 0.5,
             ghost_max_chars: 8,
             ghost_min_prob: 0.5,
             completion_weight: 0.45,
@@ -194,7 +196,9 @@ impl Predictor {
 
     fn margin(&self, job: &LlmJob, i: usize) -> f32 {
         match (job.cost(0), job.cost(i)) {
-            (Some(c0), Some(ci)) => self.cfg.min_switch_margin + (ci - c0).max(0.0),
+            (Some(c0), Some(ci)) => {
+                self.cfg.min_switch_margin + self.cfg.cost_weight * (ci - c0).max(0.0)
+            }
             _ => self.cfg.switch_margin,
         }
     }
@@ -734,8 +738,8 @@ mod tests {
         let scores = Some(vec![-28.5, -23.0, -22.0]);
         let mut j = job(&["片你的", "騙你的", "遍你的"]);
         let cases = [
-            (vec![Some(10.0), Some(10.1), Some(14.0)], Some(1)),
-            (vec![Some(10.0), Some(13.0), Some(14.0)], None),
+            (vec![Some(10.0), Some(10.1), Some(16.0)], Some(1)),
+            (vec![Some(10.0), Some(13.5), Some(16.0)], None),
             (vec![Some(10.0), Some(10.1), Some(11.0)], Some(2)),
         ];
         for (costs, want) in cases {

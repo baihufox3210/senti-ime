@@ -258,20 +258,27 @@ fn llm_correction_and_revert() {
 }
 
 #[test]
-fn llm_candidates_include_multi_word_edits() {
+fn a_second_word_is_corrected_in_the_round_after_the_first() {
     let mut e = engine(true);
     type_str(&mut e, "e03 ");
     type_str(&mut e, "su3");
     let job = last_job(&mut e);
-    let sentences = &job.candidates;
-    assert_eq!(sentences[0], e.composition(CTX));
+    assert_eq!(job.candidates[0], e.composition(CTX));
+    let best = job.candidates.iter().position(|c| c == "敢 你");
+    assert!(best.is_some(), "{:?}", job.candidates);
     assert!(
-        sentences.iter().skip(1).any(|s| {
-            let a: Vec<char> = s.chars().collect();
-            let b: Vec<char> = sentences[0].chars().collect();
-            a.len() == b.len() && a.iter().zip(&b).filter(|(x, y)| x != y).count() >= 2
-        }),
-        "應有同時改兩個字的候選：{sentences:?}"
+        e.apply_llm(LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        })
+        .is_some()
+    );
+    let next = last_job(&mut e);
+    assert_eq!(next.candidates[0], "敢 你");
+    assert!(
+        next.candidates.iter().any(|c| c == "敢 妳"),
+        "{:?}",
+        next.candidates
     );
 }
 

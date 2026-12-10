@@ -52,6 +52,7 @@ const USAGE: &str = "\
   IME_BIGRAM       語料詞 bigram 加分檔（前詞<TAB>後詞<TAB>加分），未設定時不使用
   IME_LLAMA_MODEL  --llm 使用的 GGUF 模型
   IME_SWITCH_MARGIN   覆寫語言模型切換門檻
+  IME_COST_WEIGHT     覆寫切換門檻中解碼成本差的權重
   IME_GHOST_MIN_PROB  覆寫幽靈文字的機率門檻";
 
 const GHOST_USAGE: &str = "用法：ime-cli ghost-replay [--no-phrases] [--no-model] [--complete 信心門檻 [--complete-first]] [--first N] [--out 檔案]";
@@ -267,8 +268,23 @@ impl Typist {
                 _ => None,
             });
         #[cfg(feature = "llama")]
-        if let (Some(job), Some(p)) = (job, self.predictor.as_mut()) {
-            self.engine.apply_llm(p.run(&job));
+        if let (Some(mut job), Some(p)) = (job, self.predictor.as_mut()) {
+            loop {
+                self.engine.apply_llm(p.run(&job));
+                let next = self
+                    .engine
+                    .take_effects()
+                    .into_iter()
+                    .rev()
+                    .find_map(|f| match f {
+                        Effect::Llm(j) if j.ctx == ctx => Some(j),
+                        _ => None,
+                    });
+                match next {
+                    Some(j) => job = j,
+                    None => break,
+                }
+            }
         }
         #[cfg(not(feature = "llama"))]
         drop(job);
@@ -300,6 +316,12 @@ fn load_predictor() -> CliResult<ime_predictor::Predictor> {
     {
         cfg.switch_margin = m;
         cfg.min_switch_margin = m;
+    }
+    if let Some(w) = std::env::var("IME_COST_WEIGHT")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        cfg.cost_weight = w;
     }
     if let Some(p) = std::env::var("IME_GHOST_MIN_PROB")
         .ok()

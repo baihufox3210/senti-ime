@@ -672,7 +672,13 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
 
 fn apply_result(shared: &Shared, res: LlmResult) {
     let ctx = res.ctx;
-    let Some(actions) = lock(&shared.engine).apply_llm(res) else {
+    let (actions, effects) = {
+        let mut engine = lock(&shared.engine);
+        let actions = engine.apply_llm(res);
+        (actions, engine.take_effects())
+    };
+    dispatch(shared, effects);
+    let Some(actions) = actions else {
         return;
     };
     let route = lock(&shared.routes)
