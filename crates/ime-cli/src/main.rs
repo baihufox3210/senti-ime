@@ -35,6 +35,10 @@ const USAGE: &str = "\
                                  只印統計數字；--show 另外列出轉錯的句子（只輸出到終端機）；
                                  --first N 只用最早的 N 句（固定範圍才能公平比較模型）；
                                  --out 檔案 逐句寫入 1／0（不含內容），供 eval/bench/compare.py 做配對檢定
+  ime-cli ghost-replay [--first N] [--out 檔案]
+                                 用自己的輸入紀錄評估幽靈文字：逐字以正確的前文與已打部分詢問模型，
+                                 提示與接下來的字完全相同就當作接受並跳過，只印統計（需 llama 功能）；
+                                 --out 逐句寫入「省下字數<TAB>字數」（不含內容）
   ime-cli bench-lm (--corpus 檔案 | --history) [--limit N] [--out 檔案]
                                  語言模型基準：每字位元數（跨詞表可比）與同音詞判別力（需 llama 功能）；
                                  --corpus 一行一段文字；--history 用自己的輸入紀錄，只印統計
@@ -43,7 +47,9 @@ const USAGE: &str = "\
   IME_LEXICON      中文詞庫路徑，未設定時使用內建範例
   IME_ENGLISH      英文字表路徑，未設定時使用內建範例
   IME_BIGRAM       語料詞 bigram 加分檔（前詞<TAB>後詞<TAB>加分），未設定時不使用
-  IME_LLAMA_MODEL  --llm 使用的 GGUF 模型";
+  IME_LLAMA_MODEL  --llm 使用的 GGUF 模型
+  IME_SWITCH_MARGIN   覆寫語言模型切換門檻
+  IME_GHOST_MIN_PROB  覆寫幽靈文字的機率門檻";
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
@@ -289,6 +295,12 @@ fn load_predictor() -> CliResult<ime_predictor::Predictor> {
     {
         cfg.switch_margin = m;
         cfg.min_switch_margin = m;
+    }
+    if let Some(p) = std::env::var("IME_GHOST_MIN_PROB")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        cfg.ghost_min_prob = p;
     }
     Ok(Predictor::new(Box::new(load_model()?), cfg))
 }
@@ -633,6 +645,143 @@ fn replay(ime: &Ime, opts: ReplayOpts) -> CliResult<ExitCode> {
 }
 
 #[cfg(not(feature = "llama"))]
+fn ghost_replay(_: &[String]) -> CliResult<ExitCode> {
+    Err("ghost-replay 需要以 llama 功能編譯：cargo run -p ime-cli --features llama".into())
+}
+
+#[cfg(any(feature = "llama", test))]
+#[derive(Default, Debug, PartialEq)]
+struct GhostTally {
+    sentences: usize,
+    chars: usize,
+    asked: usize,
+    shown: usize,
+    exact: usize,
+    first: usize,
+    matched: usize,
+    saved: usize,
+}
+
+#[cfg(any(feature = "llama", test))]
+impl GhostTally {
+    fn sentence(&mut self, want: &str, mut ghost_at: impl FnMut(&str) -> Option<String>) -> usize {
+        let want: Vec<char> = want.chars().collect();
+        let before = self.saved;
+        self.sentences += 1;
+        self.chars += want.len();
+        let mut i = 1;
+        while i < want.len() {
+            self.asked += 1;
+            let typed: String = want[..i].iter().collect();
+            let Some(ghost) = ghost_at(&typed) else {
+                i += 1;
+                continue;
+            };
+            let ghost: Vec<char> = ghost.chars().collect();
+            let m = ghost
+                .iter()
+                .zip(&want[i..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            self.shown += 1;
+            self.first += usize::from(m > 0);
+            self.matched += m;
+            if m == ghost.len() {
+                self.exact += 1;
+                self.saved += m;
+                i += m;
+            } else {
+                i += 1;
+            }
+        }
+        self.saved - before
+    }
+}
+
+#[cfg(feature = "llama")]
+fn ghost_replay(args: &[String]) -> CliResult<ExitCode> {
+    use ime_core::llm::LlmJob;
+    let first = count_flag(args, "--first")?;
+    let events = open_history()?.events()?;
+    let mut predictor = load_predictor()?;
+    let mut tally = GhostTally::default();
+    let mut rows = String::new();
+    let mut last: HashMap<String, (u64, String)> = HashMap::new();
+    let started = std::time::Instant::now();
+
+    for (ts, ev) in events {
+        let HistoryEvent::Committed { program, words } = ev else {
+            continue;
+        };
+        let want = words.concat();
+        if want.chars().count() < 2 {
+            continue;
+        }
+        let context = last
+            .get(&program)
+            .filter(|(at, _)| ts.saturating_sub(*at) <= REPLAY_CONTEXT_SECS)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
+        let saved = tally.sentence(&want, |typed| {
+            predictor
+                .run(&LlmJob {
+                    ctx: 0,
+                    generation: 0,
+                    context: context.clone(),
+                    candidates: vec![typed.to_string()],
+                    costs: vec![None],
+                    want_prediction: true,
+                })
+                .ghost
+        });
+        rows.push_str(&format!("{saved}\t{}\n", want.chars().count()));
+        last.insert(program, (ts, want));
+        if first.is_some_and(|n| tally.sentences >= n) {
+            break;
+        }
+    }
+
+    let t = &tally;
+    if t.asked == 0 {
+        return Err("輸入紀錄裡沒有可評估的句子".into());
+    }
+    let pct = |a: usize, b: usize| a as f64 * 100.0 / b.max(1) as f64;
+    let (lo, hi) = bench::wilson(t.exact, t.shown);
+    let cfg = predictor.config();
+    println!(
+        "幽靈文字（門檻 {}，最多 {} 字）：{} 句、{} 字，詢問 {} 次，平均每次 {:.1} ms",
+        cfg.ghost_min_prob,
+        cfg.ghost_max_chars,
+        t.sentences,
+        t.chars,
+        t.asked,
+        started.elapsed().as_secs_f64() * 1000.0 / t.asked as f64
+    );
+    println!(
+        "顯示 {}/{}（{:.1}%）；顯示的提示整段正確 {:.1}%（95% 信賴區間 {lo:.1}–{hi:.1}），首字正確 {:.1}%，平均吻合 {:.2} 字",
+        t.shown,
+        t.asked,
+        pct(t.shown, t.asked),
+        pct(t.exact, t.shown),
+        pct(t.first, t.shown),
+        t.matched as f64 / t.shown.max(1) as f64
+    );
+    println!(
+        "照單全收時省下 {}/{} 字（{:.1}%），每次接受平均 {:.2} 字；錯誤提示 {} 次（每百字 {:.1} 次）",
+        t.saved,
+        t.chars,
+        pct(t.saved, t.chars),
+        t.saved as f64 / t.exact.max(1) as f64,
+        t.shown - t.exact,
+        pct(t.shown - t.exact, t.chars)
+    );
+    if let Some(path) = flag_value(args, "--out")? {
+        std::fs::write(path, rows)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(feature = "llama"))]
 fn bench_lm(_: &Ime, _: &[String]) -> CliResult<ExitCode> {
     Err("bench-lm 需要以 llama 功能編譯：cargo run -p ime-cli --features llama".into())
 }
@@ -805,6 +954,7 @@ fn run() -> CliResult<ExitCode> {
                 },
             )
         }
+        "ghost-replay" => ghost_replay(rest),
         "bench-lm" => bench_lm(&Ime::load()?, rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
@@ -850,5 +1000,30 @@ mod tests {
             Some("w8 up6c;6")
         );
         assert_eq!(sentence_keys(&words(&["她"]), &readings), None);
+    }
+
+    #[test]
+    fn ghost_tally_accepts_only_exact_continuations() {
+        let mut t = GhostTally::default();
+        let saved = t.sentence("今天天氣很好", |typed| match typed {
+            "今" => Some("天天".into()),
+            "今天天" => Some("氣不錯".into()),
+            "今天天氣" => Some("很好".into()),
+            _ => None,
+        });
+        assert_eq!(saved, 4);
+        assert_eq!(
+            t,
+            GhostTally {
+                sentences: 1,
+                chars: 6,
+                asked: 3,
+                shown: 3,
+                exact: 2,
+                first: 3,
+                matched: 5,
+                saved: 4,
+            }
+        );
     }
 }

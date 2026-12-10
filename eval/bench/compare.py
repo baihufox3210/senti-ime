@@ -57,6 +57,13 @@ def bpc(name, fname):
     return {i: v for i, v in rows}
 
 
+def ghost(name):
+    path = ROOT / name / "ghost.tsv"
+    if not path.is_file():
+        return None
+    return [tuple(map(int, line.split("\t"))) for line in path.read_text().splitlines()]
+
+
 def main():
     names = sys.argv[1:]
     if len(names) < 2:
@@ -64,7 +71,7 @@ def main():
     base, others = names[0], names[1:]
     stems = sorted(
         {p.stem for n in names for p in (ROOT / n).glob("*.tsv")}
-        - {"history", "replay"}
+        - {"history", "replay", "ghost"}
     )
     sets = [(f"{s}．同音詞首選", f"{s}.tsv", "h") for s in stems]
     sets += [
@@ -111,6 +118,23 @@ def main():
             sd = math.sqrt(sum((x - m) ** 2 for x in d) / max(len(d) - 1, 1))
             se = sd / math.sqrt(len(d))
             print(f"  {n}：{m:+.2f} ± {1.96 * se:.2f} nats/句（n={len(d)}）")
+        print()
+    rows = {n: ghost(n) for n in names}
+    if rows[base]:
+        print("## 輸入紀錄．幽靈文字省字率（p 為逐句省字多寡的配對符號檢定）")
+        for n, r in rows.items():
+            if r:
+                saved, chars = sum(s for s, _ in r), sum(c for _, c in r)
+                print(f"  {n:<28}{100 * saved / max(chars, 1):6.1f}%  省 {saved}/{chars} 字  n={len(r)}")
+        for n in others:
+            if not rows[n]:
+                continue
+            pairs = list(zip(rows[n], rows[base]))
+            more, fewer, p = mcnemar(
+                [a[0] > b[0] for a, b in pairs], [b[0] > a[0] for a, b in pairs]
+            )
+            verdict = "顯著" if p < 0.05 else "不顯著"
+            print(f"  {n} 對 {base}：對照省較多 {more} 句、基準省較多 {fewer} 句，p={p:.3f}（{verdict}）")
         print()
 
 
