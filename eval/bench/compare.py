@@ -121,11 +121,11 @@ def main():
         print()
     rows = {n: ghost(n) for n in names}
     if rows[base]:
-        print("## 輸入紀錄．幽靈文字省字率（p 為逐句省字多寡的配對符號檢定）")
+        print("## 輸入紀錄．幽靈文字淨省鍵率（p 為逐句省鍵多寡的配對符號檢定）")
         for n, r in rows.items():
             if r:
-                saved, chars = sum(s for s, _ in r), sum(c for _, c in r)
-                print(f"  {n:<28}{100 * saved / max(chars, 1):6.1f}%  省 {saved}/{chars} 字  n={len(r)}")
+                saved, keys = sum(s for s, _ in r), sum(k for _, k in r)
+                print(f"  {n:<28}{100 * saved / max(keys, 1):6.1f}%  省 {saved}/{keys} 鍵  n={len(r)}")
         for n in others:
             if not rows[n]:
                 continue

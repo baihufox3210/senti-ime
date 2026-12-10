@@ -28,8 +28,8 @@ if [ "$n" -gt 0 ]; then
     $cli bench-lm --history --limit "$n" --out "$out/history.tsv"
     echo "-- 重打整句（完整引擎＋模型）"
     $cli replay --llm --first "$n" --out "$out/replay.tsv"
-    echo "-- 幽靈文字（逐字詢問，提示完全吻合才接受）"
-    $cli ghost-replay --first "$n" --out "$out/ghost.tsv"
+    echo "-- 幽靈文字（只看語言模型；常用片語與模型無關）"
+    $cli ghost-replay --no-phrases --first "$n" --out "$out/ghost.tsv"
   } >> "$out/report.txt"
 fi
 

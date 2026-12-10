@@ -17,7 +17,7 @@ use ime_protocol::{CtxId, KeyEvent, ShellMsg};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(any(feature = "llama", test))]
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
 mod bench;
 
 const SAMPLE_LEX: &str = include_str!("../../../data/zh/lexicon.sample.tsv");
@@ -35,10 +35,12 @@ const USAGE: &str = "\
                                  只印統計數字；--show 另外列出轉錯的句子（只輸出到終端機）；
                                  --first N 只用最早的 N 句（固定範圍才能公平比較模型）；
                                  --out 檔案 逐句寫入 1／0（不含內容），供 eval/bench/compare.py 做配對檢定
-  ime-cli ghost-replay [--first N] [--out 檔案]
-                                 用自己的輸入紀錄評估幽靈文字：逐字以正確的前文與已打部分詢問模型，
-                                 提示與接下來的字完全相同就當作接受並跳過，只印統計（需 llama 功能）；
-                                 --out 逐句寫入「省下字數<TAB>字數」（不含內容）
+  ime-cli ghost-replay [--no-phrases] [--no-model] [--first N] [--out 檔案]
+                                 用自己的輸入紀錄評估幽靈文字：逐字以正確的前文與已打部分詢問，
+                                 先查常用片語（只用該句之前的紀錄建立）再問語言模型；提示完全吻合就按右鍵，
+                                 只有前幾個詞吻合就按 Shift+右鍵逐詞接受，只印統計；
+                                 --no-phrases／--no-model 只評估其中一種（評估模型需 llama 功能）；
+                                 --out 逐句寫入「淨省鍵數<TAB>鍵數」（不含內容）
   ime-cli bench-lm (--corpus 檔案 | --history) [--limit N] [--out 檔案]
                                  語言模型基準：每字位元數（跨詞表可比）與同音詞判別力（需 llama 功能）；
                                  --corpus 一行一段文字；--history 用自己的輸入紀錄，只印統計
@@ -50,6 +52,9 @@ const USAGE: &str = "\
   IME_LLAMA_MODEL  --llm 使用的 GGUF 模型
   IME_SWITCH_MARGIN   覆寫語言模型切換門檻
   IME_GHOST_MIN_PROB  覆寫幽靈文字的機率門檻";
+
+const GHOST_USAGE: &str =
+    "用法：ime-cli ghost-replay [--no-phrases] [--no-model] [--first N] [--out 檔案]";
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
@@ -506,8 +511,11 @@ fn dachen_keys(syl: &Syllable) -> Option<String> {
     Some(out)
 }
 
-fn sentence_keys(words: &[String], readings: &HashMap<String, Vec<Syllable>>) -> Option<String> {
-    let mut keys = String::new();
+fn syllable_keys(
+    words: &[String],
+    readings: &HashMap<String, Vec<Syllable>>,
+) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
     for w in words {
         let syls: Vec<&Syllable> = match readings.get(w) {
             Some(s) => s.iter().collect(),
@@ -517,10 +525,20 @@ fn sentence_keys(words: &[String], readings: &HashMap<String, Vec<Syllable>>) ->
                 .collect::<Option<_>>()?,
         };
         for syl in syls {
-            keys.push_str(&dachen_keys(syl)?);
+            keys.push(dachen_keys(syl)?);
         }
     }
     Some(keys)
+}
+
+fn sentence_keys(words: &[String], readings: &HashMap<String, Vec<Syllable>>) -> Option<String> {
+    syllable_keys(words, readings).map(|k| k.concat())
+}
+
+fn char_keys(words: &[String], readings: &HashMap<String, Vec<Syllable>>) -> Option<Vec<usize>> {
+    let keys = syllable_keys(words, readings)?;
+    (keys.len() == words.iter().map(|w| w.chars().count()).sum::<usize>())
+        .then(|| keys.iter().map(String::len).collect())
 }
 
 fn open_history() -> CliResult<FileStore> {
@@ -644,68 +662,148 @@ fn replay(ime: &Ime, opts: ReplayOpts) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(not(feature = "llama"))]
-fn ghost_replay(_: &[String]) -> CliResult<ExitCode> {
-    Err("ghost-replay 需要以 llama 功能編譯：cargo run -p ime-cli --features llama".into())
+struct Ghost {
+    text: String,
+    breaks: Vec<usize>,
+    phrase: bool,
 }
 
-#[cfg(any(feature = "llama", test))]
+#[derive(Default, Debug, PartialEq)]
+struct GhostSource {
+    shown: usize,
+    exact: usize,
+    partial: usize,
+    first: usize,
+    saved_chars: usize,
+    saved_keys: usize,
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct GhostTally {
     sentences: usize,
     chars: usize,
+    keys: usize,
     asked: usize,
-    shown: usize,
-    exact: usize,
-    first: usize,
-    matched: usize,
-    saved: usize,
+    presses: usize,
+    phrase: GhostSource,
+    model: GhostSource,
 }
 
-#[cfg(any(feature = "llama", test))]
 impl GhostTally {
-    fn sentence(&mut self, want: &str, mut ghost_at: impl FnMut(&str) -> Option<String>) -> usize {
-        let want: Vec<char> = want.chars().collect();
-        let before = self.saved;
+    fn sentence(
+        &mut self,
+        want: &[(char, usize)],
+        mut ghost_at: impl FnMut(&str) -> Option<Ghost>,
+    ) -> usize {
+        let mut saved = 0;
         self.sentences += 1;
         self.chars += want.len();
+        self.keys += want.iter().map(|&(_, k)| k).sum::<usize>();
         let mut i = 1;
         while i < want.len() {
             self.asked += 1;
-            let typed: String = want[..i].iter().collect();
+            let typed: String = want[..i].iter().map(|&(c, _)| c).collect();
             let Some(ghost) = ghost_at(&typed) else {
                 i += 1;
                 continue;
             };
-            let ghost: Vec<char> = ghost.chars().collect();
-            let m = ghost
+            let text: Vec<char> = ghost.text.chars().collect();
+            let m = text
                 .iter()
                 .zip(&want[i..])
-                .take_while(|(a, b)| a == b)
+                .take_while(|(a, (b, _))| *a == b)
                 .count();
-            self.shown += 1;
-            self.first += usize::from(m > 0);
-            self.matched += m;
-            if m == ghost.len() {
-                self.exact += 1;
-                self.saved += m;
-                i += m;
+            let src = if ghost.phrase {
+                &mut self.phrase
             } else {
+                &mut self.model
+            };
+            src.shown += 1;
+            src.first += usize::from(m > 0);
+            let (take, presses) = if m == text.len() {
+                src.exact += 1;
+                (m, 1)
+            } else {
+                let words = ghost.breaks.iter().take_while(|&&b| b <= m).count();
+                let take = ghost.breaks[..words].last().copied().unwrap_or(0);
+                src.partial += usize::from(take > 0);
+                (take, words)
+            };
+            if take == 0 {
                 i += 1;
+                continue;
             }
+            let keys: usize = want[i..i + take].iter().map(|&(_, k)| k).sum();
+            let net = keys.saturating_sub(presses);
+            src.saved_chars += take;
+            src.saved_keys += net;
+            self.presses += presses;
+            saved += net;
+            i += take;
         }
-        self.saved - before
+        saved
     }
 }
 
+struct GhostOpts {
+    phrases: bool,
+    model: bool,
+    first: Option<usize>,
+    out: Option<String>,
+}
+
 #[cfg(feature = "llama")]
-fn ghost_replay(args: &[String]) -> CliResult<ExitCode> {
-    use ime_core::llm::LlmJob;
-    let first = count_flag(args, "--first")?;
+type ModelGhost = ime_predictor::Predictor;
+#[cfg(not(feature = "llama"))]
+type ModelGhost = std::convert::Infallible;
+
+#[cfg(feature = "llama")]
+fn model_ghost(predictor: &mut ModelGhost, context: &str, typed: &str) -> Option<Ghost> {
+    let res = predictor.run(&ime_core::llm::LlmJob {
+        ctx: 0,
+        generation: 0,
+        context: context.to_string(),
+        candidates: vec![typed.to_string()],
+        costs: vec![None],
+        want_prediction: true,
+    });
+    res.ghost.map(|text| Ghost {
+        text,
+        breaks: res.ghost_breaks,
+        phrase: false,
+    })
+}
+
+#[cfg(not(feature = "llama"))]
+fn model_ghost(never: &mut ModelGhost, _: &str, _: &str) -> Option<Ghost> {
+    match *never {}
+}
+
+fn ghost_replay(ime: &Ime, opts: GhostOpts) -> CliResult<ExitCode> {
+    use ime_core::phrases::PhraseBook;
+    if opts.model && !cfg!(feature = "llama") {
+        return Err(
+            "評估模型的幽靈文字需要以 llama 功能編譯：cargo run -p ime-cli --features llama（或加 --no-model 只評估常用片語）"
+                .into(),
+        );
+    }
+    if !opts.phrases && !opts.model {
+        return Err("--no-phrases 和 --no-model 不能同時使用".into());
+    }
     let events = open_history()?.events()?;
-    let mut predictor = load_predictor()?;
+    let readings = ime.lex.word_readings();
+    #[cfg(feature = "llama")]
+    let mut predictor = if opts.model {
+        Some(load_predictor()?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "llama"))]
+    let mut predictor: Option<ModelGhost> = None;
     let mut tally = GhostTally::default();
+    let mut skipped = 0usize;
     let mut rows = String::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut last: HashMap<String, (u64, String)> = HashMap::new();
     let started = std::time::Instant::now();
 
@@ -714,29 +812,39 @@ fn ghost_replay(args: &[String]) -> CliResult<ExitCode> {
             continue;
         };
         let want = words.concat();
+        let book = if opts.phrases {
+            PhraseBook::new(&seen)
+        } else {
+            PhraseBook::default()
+        };
+        seen.push(want.clone());
         if want.chars().count() < 2 {
             continue;
         }
+        let Some(keys) = char_keys(&words, &readings) else {
+            skipped += 1;
+            continue;
+        };
         let context = last
             .get(&program)
             .filter(|(at, _)| ts.saturating_sub(*at) <= REPLAY_CONTEXT_SECS)
             .map(|(_, t)| t.clone())
             .unwrap_or_default();
-        let saved = tally.sentence(&want, |typed| {
-            predictor
-                .run(&LlmJob {
-                    ctx: 0,
-                    generation: 0,
-                    context: context.clone(),
-                    candidates: vec![typed.to_string()],
-                    costs: vec![None],
-                    want_prediction: true,
-                })
-                .ghost
+        let chars: Vec<(char, usize)> = want.chars().zip(keys).collect();
+        let saved = tally.sentence(&chars, |typed| {
+            if let Some(text) = book.predict(&format!("{context}{typed}")) {
+                return Some(Ghost {
+                    text,
+                    breaks: Vec::new(),
+                    phrase: true,
+                });
+            }
+            model_ghost(predictor.as_mut()?, &context, typed)
         });
-        rows.push_str(&format!("{saved}\t{}\n", want.chars().count()));
+        let total: usize = chars.iter().map(|&(_, k)| k).sum();
+        rows.push_str(&format!("{saved}\t{total}\n"));
         last.insert(program, (ts, want));
-        if first.is_some_and(|n| tally.sentences >= n) {
+        if opts.first.is_some_and(|n| tally.sentences >= n) {
             break;
         }
     }
@@ -746,36 +854,74 @@ fn ghost_replay(args: &[String]) -> CliResult<ExitCode> {
         return Err("輸入紀錄裡沒有可評估的句子".into());
     }
     let pct = |a: usize, b: usize| a as f64 * 100.0 / b.max(1) as f64;
-    let (lo, hi) = bench::wilson(t.exact, t.shown);
-    let cfg = predictor.config();
-    println!(
-        "幽靈文字（門檻 {}，最多 {} 字）：{} 句、{} 字，詢問 {} 次，平均每次 {:.1} ms",
-        cfg.ghost_min_prob,
-        cfg.ghost_max_chars,
+    let mut out = BufWriter::new(io::stdout().lock());
+    let threshold = {
+        #[cfg(feature = "llama")]
+        {
+            predictor.as_ref().map(|p| {
+                let c = p.config();
+                format!(
+                    "，模型門檻 {}、最多 {} 字",
+                    c.ghost_min_prob, c.ghost_max_chars
+                )
+            })
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            None::<String>
+        }
+    };
+    writeln!(
+        out,
+        "幽靈文字{}：{} 句、{} 字、{} 鍵，詢問 {} 次，平均每次 {:.1} ms，找不到讀音而略過 {skipped} 句",
+        threshold.unwrap_or_default(),
         t.sentences,
         t.chars,
+        t.keys,
         t.asked,
         started.elapsed().as_secs_f64() * 1000.0 / t.asked as f64
-    );
-    println!(
-        "顯示 {}/{}（{:.1}%）；顯示的提示整段正確 {:.1}%（95% 信賴區間 {lo:.1}–{hi:.1}），首字正確 {:.1}%，平均吻合 {:.2} 字",
-        t.shown,
-        t.asked,
-        pct(t.shown, t.asked),
-        pct(t.exact, t.shown),
-        pct(t.first, t.shown),
-        t.matched as f64 / t.shown.max(1) as f64
-    );
-    println!(
-        "照單全收時省下 {}/{} 字（{:.1}%），每次接受平均 {:.2} 字；錯誤提示 {} 次（每百字 {:.1} 次）",
-        t.saved,
+    )?;
+    for (label, src, on) in [
+        ("常用片語", &t.phrase, opts.phrases),
+        ("語言模型", &t.model, opts.model),
+    ] {
+        if !on {
+            continue;
+        }
+        let useless = src.shown - src.exact - src.partial;
+        let (lo, hi) = bench::wilson(src.exact, src.shown);
+        writeln!(
+            out,
+            "  {label}：顯示 {}/{}（{:.1}%）；整段正確 {:.1}%（95% 信賴區間 {lo:.1}–{hi:.1}），只有前幾個詞正確 {:.1}%，首字正確 {:.1}%；省 {} 字、{} 鍵；無用提示 {useless} 次（每百字 {:.1} 次）",
+            src.shown,
+            t.asked,
+            pct(src.shown, t.asked),
+            pct(src.exact, src.shown),
+            pct(src.partial, src.shown),
+            pct(src.first, src.shown),
+            src.saved_chars,
+            src.saved_keys,
+            pct(useless, t.chars)
+        )?;
+    }
+    let saved_chars = t.phrase.saved_chars + t.model.saved_chars;
+    let saved_keys = t.phrase.saved_keys + t.model.saved_keys;
+    let useless: usize = [&t.phrase, &t.model]
+        .iter()
+        .map(|s| s.shown - s.exact - s.partial)
+        .sum();
+    writeln!(
+        out,
+        "合計：省下 {saved_chars}/{} 字（{:.1}%）、淨省 {saved_keys}/{} 鍵（{:.1}%，已扣掉接受用的 {} 次右鍵）；無用提示每百字 {:.1} 次",
         t.chars,
-        pct(t.saved, t.chars),
-        t.saved as f64 / t.exact.max(1) as f64,
-        t.shown - t.exact,
-        pct(t.shown - t.exact, t.chars)
-    );
-    if let Some(path) = flag_value(args, "--out")? {
+        pct(saved_chars, t.chars),
+        t.keys,
+        pct(saved_keys, t.keys),
+        t.presses,
+        pct(useless, t.chars)
+    )?;
+    out.flush()?;
+    if let Some(path) = opts.out {
         std::fs::write(path, rows)?;
     }
     Ok(ExitCode::SUCCESS)
@@ -954,7 +1100,28 @@ fn run() -> CliResult<ExitCode> {
                 },
             )
         }
-        "ghost-replay" => ghost_replay(rest),
+        "ghost-replay" => {
+            let known = ["--no-phrases", "--no-model", "--first", "--out"];
+            let mut skip = false;
+            for a in rest {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                skip = a == "--first" || a == "--out";
+                if !known.contains(&a.as_str()) {
+                    return Err(GHOST_USAGE.into());
+                }
+            }
+            ghost_replay(
+                &Ime::load()?,
+                GhostOpts {
+                    phrases: !rest.iter().any(|a| a == "--no-phrases"),
+                    model: !rest.iter().any(|a| a == "--no-model"),
+                    first: count_flag(rest, "--first")?,
+                    out: flag_value(rest, "--out")?.map(str::to_string),
+                },
+            )
+        }
         "bench-lm" => bench_lm(&Ime::load()?, rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
@@ -1002,28 +1169,62 @@ mod tests {
         assert_eq!(sentence_keys(&words(&["她"]), &readings), None);
     }
 
+    fn ghost(text: &str, breaks: &[usize], phrase: bool) -> Option<Ghost> {
+        Some(Ghost {
+            text: text.into(),
+            breaks: breaks.to_vec(),
+            phrase,
+        })
+    }
+
+    fn keyed(text: &str) -> Vec<(char, usize)> {
+        text.chars().map(|c| (c, 3)).collect()
+    }
+
     #[test]
-    fn ghost_tally_accepts_only_exact_continuations() {
+    fn ghost_tally_accepts_exact_ghosts_whole_and_others_word_by_word() {
         let mut t = GhostTally::default();
-        let saved = t.sentence("今天天氣很好", |typed| match typed {
-            "今" => Some("天天".into()),
-            "今天天" => Some("氣不錯".into()),
-            "今天天氣" => Some("很好".into()),
+        let saved = t.sentence(&keyed("今天天氣很好喔"), |typed| match typed {
+            "今" => ghost("天天", &[1], true),
+            "今天天" => ghost("氣真不錯", &[1, 2], false),
+            "今天天氣" => ghost("很好吧", &[2], false),
+            "今天天氣很好" => ghost("嗎", &[], false),
             _ => None,
         });
-        assert_eq!(saved, 4);
+        assert_eq!(saved, 5 + 2 + 5);
         assert_eq!(
             t,
             GhostTally {
                 sentences: 1,
-                chars: 6,
-                asked: 3,
-                shown: 3,
-                exact: 2,
-                first: 3,
-                matched: 5,
-                saved: 4,
+                chars: 7,
+                keys: 21,
+                asked: 4,
+                presses: 3,
+                phrase: GhostSource {
+                    shown: 1,
+                    exact: 1,
+                    partial: 0,
+                    first: 1,
+                    saved_chars: 2,
+                    saved_keys: 5,
+                },
+                model: GhostSource {
+                    shown: 3,
+                    exact: 0,
+                    partial: 2,
+                    first: 2,
+                    saved_chars: 3,
+                    saved_keys: 7,
+                },
             }
         );
+    }
+
+    #[test]
+    fn char_keys_count_the_dachen_keys_of_each_character() {
+        let lex = MemLexicon::from_tsv("你\tㄋㄧˇ\t10\n吃飯\tㄔ ㄈㄢˋ\t10\n").unwrap();
+        let readings = lex.word_readings();
+        let words = vec!["你".to_string(), "吃飯".to_string()];
+        assert_eq!(char_keys(&words, &readings), Some(vec![3, 2, 3]));
     }
 }
