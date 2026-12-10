@@ -23,6 +23,7 @@ public:
     bool connected() const { return connected_; }
 
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void applyColorScheme(const QString &mode);
     Q_INVOKABLE bool addWord(const QString &zhuyin, const QString &text);
     Q_INVOKABLE bool forgetWord(const QString &text);
     Q_INVOKABLE bool forgetLearned();

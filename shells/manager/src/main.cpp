@@ -7,6 +7,9 @@
 #include "backend.h"
 
 int main(int argc, char *argv[]) {
+    if (!qEnvironmentVariableIsSet("QT_WAYLAND_DECORATION")) {
+        qputenv("QT_WAYLAND_DECORATION", "adwaita");
+    }
     QGuiApplication app(argc, argv);
     app.setOrganizationName("senti-ime");
     app.setApplicationName("senti-ime-manager");

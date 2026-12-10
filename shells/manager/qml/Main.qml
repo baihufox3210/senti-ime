@@ -14,6 +14,10 @@ ApplicationWindow {
     title: "Senti 注音"
     color: Theme.bg
 
+    readonly property string themeMode: Theme.mode
+    onThemeModeChanged: backend.applyColorScheme(themeMode)
+    Component.onCompleted: backend.applyColorScheme(themeMode)
+
     readonly property var titles: ["輸入測試", "個人詞彙"]
 
     function toast(message) {

@@ -1,5 +1,7 @@
 #include "backend.h"
 
+#include <QGuiApplication>
+#include <QStyleHints>
 #include <QVariantMap>
 
 namespace {
@@ -21,6 +23,13 @@ Backend::Backend(const char *endpoint, QObject *parent)
 
 Backend::~Backend() {
     ime_client_free(client_);
+}
+
+void Backend::applyColorScheme(const QString &mode) {
+    const auto scheme = mode == QLatin1String("dark")    ? Qt::ColorScheme::Dark
+                        : mode == QLatin1String("light") ? Qt::ColorScheme::Light
+                                                         : Qt::ColorScheme::Unknown;
+    QGuiApplication::styleHints()->setColorScheme(scheme);
 }
 
 void Backend::refresh() {
