@@ -1270,6 +1270,19 @@ impl Engine {
                 let shown: String = g.text.chars().skip(skip).take(take).collect();
                 (shown == o.text).then(|| (*cost, g.raw.clone(), g.text.clone()))
             });
+            let keep = keep.or_else(|| {
+                let mut locks = base.clone();
+                locks.push(Lock {
+                    raw: b..e,
+                    text: o.text.clone(),
+                });
+                let (cost, _) = s
+                    .decoder
+                    .nbest_scored(spans, lex, &locks, 1)
+                    .into_iter()
+                    .next()?;
+                Some((cost, b..e, o.text.clone()))
+            });
             if let Some((cost, raw, text)) = keep
                 && cost - free_cost <= ABSORB_MARGIN
             {
@@ -3085,6 +3098,26 @@ mod tests {
         pick_auto(&mut e, "加");
         type_str(&mut e, "rm4");
         assert_eq!(e.composition(CTX), "加劇");
+    }
+
+    #[test]
+    fn llm_edit_survives_when_many_homophones_crowd_the_alternatives() {
+        let ji: String = "計技際記紀季繼寄祭濟劑既忌覬冀驥績跡寂薊"
+            .chars()
+            .map(|c| format!("{c}\tㄐㄧˋ\t50\n"))
+            .collect();
+        let lex = format!(
+            "都\tㄉㄡ\t200\n兜\tㄉㄡ\t10\n懶\tㄌㄢˇ\t100\n攬\tㄌㄢˇ\t120\n兜攬\tㄉㄡ ㄌㄢˇ\t150\n{ji}"
+        );
+        let mut e = engine_with(&lex, EngineConfig::default());
+        type_str(&mut e, "2. x03ru");
+        pick_auto(&mut e, "都懶ru");
+        type_str(&mut e, "4");
+        assert!(
+            e.composition(CTX).starts_with("都懶"),
+            "{}",
+            e.composition(CTX)
+        );
     }
 
     #[test]
