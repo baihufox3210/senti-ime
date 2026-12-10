@@ -36,7 +36,7 @@ systemctl --user enable --now senti-ime-daemon
 
 Then add the "Senti 注音" input method in the fcitx5 configuration.
 
-The package contains the daemon (with llama.cpp and Vulkan GPU support), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model Qwen3.5-0.8B Q8_0 (about 800 MB). Every download is pinned to a fixed version and verified by SHA-256.
+The package contains the daemon (with llama.cpp and Vulkan GPU support), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model senti-ime-v2-0.26B Q4_K_M (about 170 MB, CC-BY-NC-SA-4.0, non-commercial use only). Every download is pinned to a fixed version and verified by SHA-256.
 
 ### Manual installation
 
@@ -62,7 +62,7 @@ scripts/fetch_lexicon.sh
 
 On a machine without network access, download the three files listed by `scripts/fetch_lexicon.sh --help` on another machine, copy them into one folder and run `scripts/fetch_lexicon.sh --from FOLDER`. The checksums are still verified.
 
-Put the language model at `~/.local/share/senti-ime/models/model.gguf`. Use `Qwen3.5-0.8B-Q8_0.gguf` from [unsloth/Qwen3.5-0.8B-GGUF](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF): the ggml-org build merges `ssm_alpha` and `ssm_beta` into a single tensor, which the bundled llama.cpp cannot load. Without a model the input method still works, just without model assistance.
+Put the language model at `~/.local/share/senti-ime/models/model.gguf`. Use `senti-ime-v2-0.26B-Q4_K_M.gguf` from [baihufox/senti-ime-v2-0.26B](https://huggingface.co/baihufox/senti-ime-v2-0.26B) (CC-BY-NC-SA-4.0, non-commercial use only). Other Qwen3.5-architecture GGUF files also load, but the ggml-org build of Qwen3.5-0.8B merges `ssm_alpha` and `ssm_beta` into a single tensor, which the bundled llama.cpp cannot load; use the unsloth build of it instead. Without a model the input method still works, just without model assistance.
 
 ## Usage
 

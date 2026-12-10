@@ -10,7 +10,7 @@ Last reviewed: 2026-12-05.
 |---|---|---|---|
 | [libchewing-data](https://github.com/chewing/libchewing-data) lexicon | LGPL-2.1-or-later | Data file `lexicon.tsv`, downloaded at install time | Keep the notice; the file stays replaceable by the user |
 | [FrequencyWords](https://github.com/hermitdave/FrequencyWords) word list | CC-BY-SA-4.0 | Data file `english.txt`, downloaded at install time | Credit the authors and keep the converted list under CC-BY-SA-4.0 |
-| [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) model | Apache-2.0 | Data file `model.gguf`, downloaded at install time | Keep the license and notices |
+| [senti-ime-v2-0.26B](https://huggingface.co/baihufox/senti-ime-v2-0.26B) model | CC-BY-NC-SA-4.0 | Data file `model.gguf`, downloaded at install time | Non-commercial use only; credit and share alike |
 | Corpus word-pair table | Statistics derived from ODC-By and generated text, see below | Data file `bigram.tsv`, packaged with the PKGBUILD | Credit the sources below |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | Statically linked into the daemon (`llama` feature) | Include the MIT notice |
 | Rust crates (151) | Permissive, see below | Statically linked into every binary | Include each crate's notice |
@@ -45,9 +45,9 @@ Nothing in the first three rows is compiled into a binary. The program reads the
 
 ### Language model
 
-- **Source**: `Qwen3.5-0.8B-Q8_0.gguf` from the unsloth GGUF repository, pinned to revision `6ab4614`.
-- **License**: Apache-2.0. The upstream [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) page declares Apache-2.0; the unsloth repository's own license field was not confirmed and is assumed to match its base model.
-- **Copyright**: Qwen Team, Alibaba Cloud.
+- **Source**: `senti-ime-v2-0.26B-Q4_K_M.gguf` from [baihufox/senti-ime-v2-0.26B](https://huggingface.co/baihufox/senti-ime-v2-0.26B), pinned to revision `4bc4ea9`. A 264M-parameter model pretrained from scratch with the project's own tokenizer, then quantized.
+- **License**: CC-BY-NC-SA-4.0, because the pretraining corpus included Taiwan-Text-Excellence-2B, which forbids commercial use. The package as a whole therefore may not be used commercially while this model is the default. Replace `model.gguf` with another model to lift that limit.
+- **Not derived from Qwen weights**: the architecture follows Qwen3.5 (Gated DeltaNet), but the weights are trained from scratch.
 
 ## Linked code
 

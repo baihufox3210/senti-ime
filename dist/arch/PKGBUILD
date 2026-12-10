@@ -4,27 +4,27 @@ pkgrel=1
 pkgdesc='Chinese-English zhuyin input method for fcitx5 with an on-device language model'
 arch=('x86_64')
 url='https://github.com/baihufox3210/senti-ime'
-license=('MIT' 'LGPL-2.1-or-later' 'CC-BY-SA-4.0' 'Apache-2.0')
+license=('MIT' 'LGPL-2.1-or-later' 'CC-BY-SA-4.0' 'CC-BY-NC-SA-4.0')
 depends=('fcitx5' 'gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'vulkan-icd-loader')
 makedepends=('cargo' 'clang' 'cmake' 'python' 'shaderc' 'vulkan-headers')
 optdepends=('vulkan-driver: run the language model on the GPU')
-options=('!lto' '!debug')
+options=('!lto' '!debug' '!strip')
 install=senti-ime.install
 
 _chewing=v2026.3.22
 _freqwords=525f9b560de45753a5ea01069454e72e9aa541c6
-_model_rev=6ab461498e2023f6e3c1baea90a8f0fe38ab64d0
-_model=Qwen3.5-0.8B-Q8_0
+_model_rev=4bc4ea98f2ab6f974f117e6a0219be5a5fd110d5
+_model=senti-ime-v2-0.26B-Q4_K_M
 _bigram=19214bc
 source=("tsi-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/tsi.csv"
         "word-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/word.csv"
         "en_50k-${_freqwords:0:7}.txt::https://raw.githubusercontent.com/hermitdave/FrequencyWords/$_freqwords/content/2018/en/en_50k.txt"
-        "$_model-${_model_rev:0:7}.gguf::https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/$_model_rev/$_model.gguf"
+        "$_model-${_model_rev:0:7}.gguf::https://huggingface.co/baihufox/senti-ime-v2-0.26B/resolve/$_model_rev/$_model.gguf"
         "bigram-$_bigram.tsv")
 sha256sums=('c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428'
             'da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a'
             '5351ff405b1126ef555791dd4d9798a48e3e9a501a9fc481a9da957752cfb458'
-            '0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c'
+            'e38f243c6f6549a914bfbad6db95a6060ff729b035e51247b4a14c0e4d7d64f2'
             '19214bcd94eee806608ace8feb8ec469f4c5268c399a094f3e5eace3c1fcbccc')
 
 _root=$(realpath "$startdir/../..")
