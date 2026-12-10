@@ -691,7 +691,13 @@ fn refresh(shared: &Shared, base: &MemLexicon, rec: &mut Recorder) {
         Some(watch) => boosted(&watch.tuned(base), rec),
         None => boosted(base, rec),
     };
-    lock(&shared.engine).set_lexicon(Arc::new(lex));
+    let reverted = rec.reverted_corrections().unwrap_or_else(|e| {
+        log!("讀取被退回的自動更正失敗，暫不套用：{e}");
+        HashMap::new()
+    });
+    let mut engine = lock(&shared.engine);
+    engine.set_lexicon(Arc::new(lex));
+    engine.set_reverted_corrections(reverted);
 }
 
 fn history_worker(

@@ -110,6 +110,13 @@ const REPEAT_COST: f32 = 4.0;
 const ABSORB_MARGIN: f32 = 4.0;
 const ABSORB_NBEST: usize = 16;
 const EN_VARIANTS_PER_WORD: usize = 3;
+const REVERTS_TO_BLOCK: u32 = 2;
+
+fn rejected(reverted: &HashMap<(String, String), u32>, original: &str, corrected: &str) -> bool {
+    reverted
+        .get(&(original.to_string(), corrected.to_string()))
+        .is_some_and(|&n| n >= REVERTS_TO_BLOCK)
+}
 
 #[derive(Debug, Clone)]
 struct AutoEdit {
@@ -485,6 +492,7 @@ pub struct Engine {
     ctxs: HashMap<CtxId, CtxState>,
     effects: Vec<Effect>,
     tick: u64,
+    reverted: HashMap<(String, String), u32>,
 }
 
 struct Variant {
@@ -600,7 +608,12 @@ impl Engine {
             ctxs: HashMap::new(),
             effects: vec![],
             tick: 0,
+            reverted: HashMap::new(),
         }
+    }
+
+    pub fn set_reverted_corrections(&mut self, reverted: HashMap<(String, String), u32>) {
+        self.reverted = reverted;
     }
 
     pub fn set_lexicon(&mut self, lex: Arc<dyn Lexicon>) {
@@ -747,6 +760,7 @@ impl Engine {
                         );
                     }
                     let (program, record) = s.meta();
+                    *self.reverted.entry((to.clone(), from.clone())).or_default() += 1;
                     self.effects.push(Effect::AutoCorrectionReverted {
                         ctx,
                         program,
@@ -1335,13 +1349,15 @@ impl Engine {
                         .any(|(&(b, e), o)| o.locked && overlaps(&(b..e), r))
                 })
                 .collect();
-            if !diffs.is_empty() {
-                let original: Vec<(Range<usize>, String)> = s
-                    .segments
-                    .iter()
-                    .filter(|g| diffs.iter().any(|(r, _)| overlaps(&g.raw, r)))
-                    .map(|g| (g.raw.clone(), g.text.clone()))
-                    .collect();
+            let original: Vec<(Range<usize>, String)> = s
+                .segments
+                .iter()
+                .filter(|g| diffs.iter().any(|(r, _)| overlaps(&g.raw, r)))
+                .map(|g| (g.raw.clone(), g.text.clone()))
+                .collect();
+            let before: String = original.iter().map(|(_, t)| t.as_str()).collect();
+            let after: String = diffs.iter().map(|(_, t)| t.as_str()).collect();
+            if !diffs.is_empty() && !rejected(&self.reverted, &before, &after) {
                 for (r, text) in &diffs {
                     s.clear_overlapping(r, true);
                     s.overrides.insert(
@@ -1660,6 +1676,46 @@ mod tests {
         assert_eq!(e.composition(CTX), "妳");
         type_str(&mut e, "cl3");
         assert_eq!(e.composition(CTX), "妳好");
+    }
+
+    #[test]
+    fn a_correction_reverted_twice_is_no_longer_applied() {
+        let mut e = engine();
+        for _ in 0..2 {
+            auto_correct_ni(&mut e);
+            named(&mut e, NamedKey::Backspace);
+            named(&mut e, NamedKey::Escape);
+        }
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let best = job.candidates.iter().position(|c| c == "妳");
+        assert!(
+            e.apply_llm(LlmResult {
+                best,
+                ..LlmResult::empty(&job)
+            })
+            .is_none()
+        );
+        assert_eq!(e.composition(CTX), "你");
+    }
+
+    #[test]
+    fn reverted_corrections_from_history_block_the_same_correction() {
+        let mut e = engine();
+        e.set_reverted_corrections(HashMap::from([(("你".into(), "妳".into()), 1)]));
+        auto_correct_ni(&mut e);
+        named(&mut e, NamedKey::Backspace);
+        named(&mut e, NamedKey::Escape);
+        type_str(&mut e, "su3");
+        let job = last_job(&mut e);
+        let best = job.candidates.iter().position(|c| c == "妳");
+        assert!(
+            e.apply_llm(LlmResult {
+                best,
+                ..LlmResult::empty(&job)
+            })
+            .is_none()
+        );
     }
 
     #[test]

@@ -257,6 +257,7 @@ struct Counts {
     pairs: HashMap<(String, String), f32>,
     learned: HashMap<(String, String), u32>,
     manual: HashSet<(String, String)>,
+    reverted: HashMap<(String, String), u32>,
 }
 
 impl Counts {
@@ -275,6 +276,11 @@ impl Counts {
             }
             HistoryEvent::WordAdded { zhuyin, text } if !zhuyin.is_empty() && !text.is_empty() => {
                 self.manual.insert((zhuyin.clone(), text.clone()));
+            }
+            HistoryEvent::AutoCorrectionReverted { from, to, .. }
+                if !from.is_empty() && !to.is_empty() =>
+            {
+                *self.reverted.entry((to.clone(), from.clone())).or_default() += 1;
             }
             HistoryEvent::Committed { words, .. } => {
                 for w in words.iter().filter(|w| !w.is_empty()) {
@@ -372,6 +378,10 @@ impl Recorder {
             .iter()
             .map(|(pair, &n)| (pair.clone(), n.ln_1p() * scale))
             .collect())
+    }
+
+    pub fn reverted_corrections(&mut self) -> io::Result<HashMap<(String, String), u32>> {
+        Ok(self.counts()?.reverted.clone())
     }
 
     pub fn user_words(&mut self) -> io::Result<Vec<UserWord>> {
@@ -1530,6 +1540,22 @@ mod tests {
             HistoryEvent::decode(&learn("王小明").encode(7)),
             Some((7, learn("王小明")))
         );
+    }
+
+    #[test]
+    fn reverted_corrections_are_counted_by_original_and_correction() {
+        let dir = TempDir::new();
+        let mut r = recorder(&dir);
+        let revert = HistoryEvent::AutoCorrectionReverted {
+            program: "kate".into(),
+            from: "妳".into(),
+            to: "你".into(),
+        };
+        r.record(&revert, true).unwrap();
+        r.record(&revert, true).unwrap();
+        let want = HashMap::from([(("你".to_string(), "妳".to_string()), 2)]);
+        assert_eq!(r.reverted_corrections().unwrap(), want);
+        assert_eq!(recorder(&dir).reverted_corrections().unwrap(), want);
     }
 
     const ZY: &str = "ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ";
