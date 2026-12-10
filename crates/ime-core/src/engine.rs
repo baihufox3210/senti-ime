@@ -12,7 +12,7 @@ use crate::{LangHint, RawKey};
 use ime_protocol::{
     Action, CtxId, KeyEvent, NamedKey, PreeditSeg, Response, ShellMsg, caps, mods, style,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ impl Default for EngineConfig {
             context_chars: 400,
             costs: Costs::default(),
             enable_llm: true,
-            max_llm_candidates: 7,
+            max_llm_candidates: 32,
             page_size: 9,
             max_contexts: 256,
             word_completion: Some(WORD_COMPLETION_CONF),
@@ -106,9 +106,15 @@ const EN_CANDIDATES: usize = 26;
 const LEARN_MIN_CHARS: usize = 2;
 const LEARN_MAX_CHARS: usize = 6;
 const EN_LLM_VARIANTS: usize = 6;
-const NBEST_PER_CANDIDATE: usize = 8;
+const REFINE_ROUNDS: u8 = 3;
 const REPEAT_COST: f32 = 4.0;
-const TIE_COST: f32 = 0.5;
+const WINDOW_SEGMENTS: usize = 3;
+const WINDOW_SYLLABLES: usize = 5;
+const WINDOW_NBEST: usize = 32;
+const NEAR_TIE: f32 = 0.5;
+const LLM_TOKEN_BUDGET: usize = 64;
+const WINDOW_PER_SHAPE: usize = 2;
+const WINDOW_MAX_DELTA: f32 = 12.0;
 /// How much costlier keeping an absorbed model edit may be than the free reading before it is
 /// dropped, and how many decoder paths are searched for a reading that keeps it.
 const ABSORB_MARGIN: f32 = 4.0;
@@ -153,6 +159,7 @@ struct CtxState {
     context: ContextBuffer,
     last_auto: Option<AutoEdit>,
     job_alts: Vec<Option<Vec<WordEdit>>>,
+    refined: u8,
     decoder: Decoder,
     last_used: u64,
 }
@@ -505,82 +512,107 @@ pub struct Engine {
     phrases: Arc<PhraseBook>,
 }
 
-struct Variant {
+struct WindowEdit {
+    key: f32,
+    delta: f32,
     text: String,
-    cost: f32,
-    alts: Vec<(Range<usize>, String)>,
-    bounds: Vec<usize>,
+    alts: Vec<WordEdit>,
 }
 
-struct Sentence<'a> {
-    text: &'a str,
-    bounds: &'a [usize],
-    cost: f32,
+fn known_cost(segs: &[Segment], lex: &dyn Lexicon, cfg: &DecodeConfig) -> Option<f32> {
+    segs.iter()
+        .map(|g| {
+            lex.lookup(&g.syllables)
+                .into_iter()
+                .find(|e| e.text == g.text)
+                .map(|e| e.cost + cfg.segment_penalty)
+        })
+        .sum()
 }
 
-fn edit_span(base: &[char], base_bounds: &[usize], cand: &Sentence) -> Option<Range<usize>> {
-    let chars: Vec<char> = cand.text.chars().collect();
-    if chars.len() != base.len() {
-        return None;
-    }
-    let mut diff = (0..chars.len()).filter(|&i| chars[i] != base[i]);
-    let first = diff.next()?;
-    let last = diff.next_back().unwrap_or(first);
-    let cuts = || base_bounds.iter().chain(cand.bounds).copied();
-    if cuts().any(|b| first < b && b <= last) {
-        return None;
-    }
-    let start = cuts().filter(|&b| b <= first).max().unwrap_or(0);
-    let end = cuts().filter(|&b| b > first).min().unwrap_or(chars.len());
-    Some(start..end)
-}
-
-fn diverse(base: &Sentence, pool: &[Sentence], slots: usize) -> Vec<usize> {
-    let chars: Vec<char> = base.text.chars().collect();
-    let mut seen: Vec<(Range<usize>, usize)> = Vec::new();
-    let mut ranked: Vec<(f32, usize)> = Vec::new();
-    let mut rest = Vec::new();
-    for (i, cand) in pool.iter().enumerate() {
-        match edit_span(&chars, base.bounds, cand) {
-            Some(span) => {
-                let rank = match seen.iter_mut().find(|(r, _)| *r == span) {
-                    Some((_, n)) => {
+fn window_edits(s: &CtxState, lex: &dyn Lexicon, parts: &[String]) -> Vec<WindowEdit> {
+    let segs = &s.segments;
+    let cfg = s.decoder.config();
+    let editable = |g: &Segment| g.kind == SegKind::Zh && !g.pending && !g.locked;
+    let mut out: Vec<WindowEdit> = Vec::new();
+    for i in 0..segs.len() {
+        let mut syllables = 0;
+        for j in i..segs.len().min(i + WINDOW_SEGMENTS) {
+            if !editable(&segs[j]) {
+                break;
+            }
+            syllables += segs[j].syllables.len();
+            if syllables > WINDOW_SYLLABLES {
+                break;
+            }
+            let raw = segs[i].raw.start..segs[j].raw.end;
+            let spans: Vec<Span> = s
+                .spans
+                .iter()
+                .filter(|sp| sp.start >= raw.start && sp.end <= raw.end)
+                .cloned()
+                .collect();
+            let paths = s.decoder.nbest_scored(&spans, lex, &[], WINDOW_NBEST);
+            let shown: String = parts[i..=j].concat();
+            let Some(base) = known_cost(&segs[i..=j], lex, cfg)
+                .or_else(|| {
+                    paths
+                        .iter()
+                        .find(|(_, p)| {
+                            p.iter().map(|g| g.text.as_str()).collect::<String>() == shown
+                        })
+                        .map(|(c, _)| *c)
+                })
+                .or_else(|| paths.first().map(|(c, _)| *c))
+            else {
+                continue;
+            };
+            let head: String = parts[..i].concat();
+            let tail: String = parts[j + 1..].concat();
+            let inner: Vec<usize> = segs[i..j].iter().map(|g| g.raw.end).collect();
+            let mut shapes: Vec<(Vec<usize>, f32, usize)> = Vec::new();
+            for (cost, path) in paths {
+                let alt: String = path.iter().map(|g| g.text.as_str()).collect();
+                let delta = cost - base;
+                if alt == shown || delta > WINDOW_MAX_DELTA {
+                    continue;
+                }
+                if !inner.is_empty()
+                    && inner
+                        .iter()
+                        .all(|&cut| path.iter().any(|g| g.raw.end == cut))
+                {
+                    continue;
+                }
+                let shape: Vec<usize> = path.iter().map(|g| g.syllables.len()).collect();
+                let (lead, seen) = match shapes.iter_mut().find(|(sh, _, _)| *sh == shape) {
+                    Some((_, lead, n)) => {
                         *n += 1;
-                        *n
+                        (*lead, *n - 1)
                     }
                     None => {
-                        seen.push((span, 0));
-                        0
+                        shapes.push((shape, delta, 1));
+                        (delta, 0)
                     }
                 };
-                let rank = if cand.cost - base.cost <= TIE_COST {
-                    0
-                } else {
-                    rank
-                };
-                ranked.push((cand.cost + rank as f32 * REPEAT_COST, i));
+                let tied = delta - lead <= NEAR_TIE;
+                if !tied && seen >= WINDOW_PER_SHAPE {
+                    continue;
+                }
+                let repeat = if tied { 0 } else { seen };
+                out.push(WindowEdit {
+                    key: delta.max(0.0) + repeat as f32 * REPEAT_COST,
+                    delta,
+                    text: format!("{head}{alt}{tail}"),
+                    alts: path.into_iter().map(|g| (g.raw, g.text)).collect(),
+                });
             }
-            None => rest.push(i),
         }
     }
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let singles: Vec<usize> = ranked.into_iter().map(|(_, i)| i).collect();
-    let lead = if slots > 2 { slots - 1 } else { slots }.min(singles.len());
-    let mut order = singles[..lead].to_vec();
-    order.extend(rest.first());
-    order.extend(&singles[lead..]);
-    order.extend(rest.iter().skip(1));
-    order.truncate(slots);
-    order
-}
-
-fn char_bounds<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<usize> {
-    parts
-        .scan(0, |end, p| {
-            *end += p.chars().count();
-            Some(*end)
-        })
-        .collect()
+    out.sort_by(|a, b| a.key.total_cmp(&b.key));
+    let mut seen = HashSet::new();
+    out.retain(|e| seen.insert(e.text.clone()));
+    out
 }
 
 fn is_zhuyin_text(text: &str) -> bool {
@@ -1195,6 +1227,7 @@ impl Engine {
     fn changed(&mut self, ctx: CtxId) -> Vec<Action> {
         let s = self.ctxs.get_mut(&ctx).unwrap();
         s.generation += 1;
+        s.refined = 0;
         s.ghost = None;
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
         if self.cfg.enable_llm && s.record() && !s.raw.is_empty() {
@@ -1368,71 +1401,25 @@ impl Engine {
         let mut costs = vec![None];
         let mut job_alts = vec![None];
         if max > 1 {
-            let pending: Vec<(&Range<usize>, &str)> = s
-                .segments
-                .iter()
-                .filter(|g| g.pending)
-                .map(|g| (&g.raw, g.text.as_str()))
-                .collect();
-            let mut pool: Vec<Variant> = Vec::new();
-            for (cost, sent) in
-                s.decoder
-                    .nbest_scored(&s.spans, lex, &s.locks(false), max * NBEST_PER_CANDIDATE)
-            {
-                let keeps_pending = sent
-                    .iter()
-                    .filter(|g| g.pending)
-                    .all(|g| pending.contains(&(&g.raw, g.text.as_str())));
-                if !keeps_pending {
-                    continue;
-                }
-                let parts: Vec<String> = sent.iter().map(|g| s.seg_text(g)).collect();
-                let text = parts.concat();
-                if text == candidates[0] {
-                    costs[0] = costs[0].or(Some(cost));
-                    continue;
-                }
-                if pool.iter().any(|v| v.text == text) {
-                    continue;
-                }
-                let alts = sent
-                    .iter()
-                    .filter(|g| g.kind == SegKind::Zh && !g.pending && !g.locked)
-                    .map(|g| (g.raw.clone(), g.text.clone()))
-                    .collect();
-                let bounds = char_bounds(parts.iter().map(String::as_str));
-                pool.push(Variant {
-                    text,
-                    cost,
-                    alts,
-                    bounds,
-                });
-            }
             let parts: Vec<String> = s.segments.iter().map(|g| s.seg_text(g)).collect();
-            let bounds = char_bounds(parts.iter().map(String::as_str));
-            let base = Sentence {
-                text: &candidates[0],
-                bounds: &bounds,
-                cost: costs[0].unwrap_or(0.0),
-            };
-            let sentences: Vec<Sentence> = pool
-                .iter()
-                .map(|v| Sentence {
-                    text: &v.text,
-                    bounds: &v.bounds,
-                    cost: v.cost,
-                })
-                .collect();
-            let order = diverse(&base, &sentences, max - 1);
-            let mut pool: Vec<Option<_>> = pool.into_iter().map(Some).collect();
-            for i in order {
-                if let Some(v) = pool[i].take() {
-                    candidates.push(v.text);
-                    costs.push(Some(v.cost));
-                    job_alts.push(Some(v.alts));
+            costs[0] = Some(0.0);
+            let shown: Vec<char> = candidates[0].chars().collect();
+            let mut spent = 0;
+            for e in window_edits(s, lex, &parts) {
+                if candidates.len() >= max {
+                    break;
                 }
+                let chars: Vec<char> = e.text.chars().collect();
+                let shared = chars.iter().zip(&shown).take_while(|(a, b)| a == b).count();
+                let cost = chars.len() - shared;
+                if spent + cost > LLM_TOKEN_BUDGET {
+                    continue;
+                }
+                spent += cost;
+                candidates.push(e.text);
+                costs.push(Some(e.delta));
+                job_alts.push(Some(e.alts));
             }
-            let base: Vec<String> = s.segments.iter().map(|g| s.seg_text(g)).collect();
             let mut added = 0;
             for (i, g) in s.segments.iter().enumerate().rev() {
                 let word = !g.text.is_empty()
@@ -1446,9 +1433,9 @@ impl Engine {
                     continue;
                 }
                 for alt in english::contextual(&g.text, en, EN_VARIANTS_PER_WORD) {
-                    let mut parts = base.clone();
-                    parts[i] = alt.clone();
-                    let text = parts.concat();
+                    let mut variant = parts.clone();
+                    variant[i] = alt.clone();
+                    let text = variant.concat();
                     if added >= EN_LLM_VARIANTS || candidates.contains(&text) {
                         continue;
                     }
@@ -1480,6 +1467,7 @@ impl Engine {
             return None;
         }
         let mut changed = false;
+        let mut edited = false;
         if let Some(Some(chosen)) = res
             .best
             .filter(|&b| b > 0)
@@ -1514,11 +1502,24 @@ impl Engine {
                         },
                     );
                 }
-                s.last_auto = Some(AutoEdit {
+                let mut edit = AutoEdit {
                     added: diffs.into_iter().map(|(r, _)| r).collect(),
                     original,
-                });
+                };
+                if s.refined > 0
+                    && let Some(prev) = s.last_auto.take()
+                {
+                    edit.original
+                        .retain(|(r, _)| !prev.added.iter().any(|a| overlaps(a, r)));
+                    edit.original.extend(prev.original);
+                    edit.original.sort_by_key(|(r, _)| r.start);
+                    edit.added.extend(prev.added);
+                    edit.added.sort_by_key(|r| r.start);
+                    edit.added.dedup();
+                }
+                s.last_auto = Some(edit);
                 changed = true;
+                edited = true;
             }
         }
         if s.at_end()
@@ -1538,6 +1539,17 @@ impl Engine {
             return None;
         }
         Self::recompute(s, &*self.keymap, &*self.lex, &self.en, &self.cfg.costs);
+        if edited && self.cfg.enable_llm && s.refined < REFINE_ROUNDS && s.record() {
+            s.refined += 1;
+            let job = Self::make_job(
+                res.ctx,
+                s,
+                &*self.lex,
+                &self.en,
+                self.cfg.max_llm_candidates,
+            );
+            self.effects.push(Effect::Llm(job));
+        }
         Some(self.render(res.ctx))
     }
 
@@ -2437,13 +2449,10 @@ mod tests {
     }
 
     #[test]
-    fn llm_candidates_are_whole_sentence_nbest() {
+    fn llm_candidates_change_one_word_at_a_time() {
         let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
         type_str(&mut e, "su3cl3");
-        assert_eq!(
-            last_job(&mut e).candidates,
-            ["你好", "妳好", "你郝", "妳郝"]
-        );
+        assert_eq!(last_job(&mut e).candidates, ["你好", "妳好", "你郝"]);
     }
 
     #[test]
@@ -2456,123 +2465,76 @@ mod tests {
         assert!(costs.windows(2).all(|w| w[0] <= w[1]));
     }
 
+    const LEX_CROWD: &str = "舊址\tㄐㄧㄡˋ ㄓˇ\t50\n就\tㄐㄧㄡˋ\t10\n舊\tㄐㄧㄡˋ\t5\n只\tㄓˇ\t10\n址\tㄓˇ\t1\n計\tㄐㄧˋ\t10\n技\tㄐㄧˋ\t10\n際\tㄐㄧˋ\t10\n記\tㄐㄧˋ\t10\n紀\tㄐㄧˋ\t10\n季\tㄐㄧˋ\t10\n寄\tㄐㄧˋ\t10\n劑\tㄐㄧˋ\t10\n";
+
     #[test]
-    fn llm_candidates_spread_over_edit_positions() {
-        let words = |w: &[&str]| char_bounds(w.iter().copied());
-        let pool = [
-            (
-                "你吃過犯了嘛",
-                words(&["你", "吃", "過", "犯了", "嘛"]),
-                49.2,
-            ),
-            (
-                "你吃過犯了蟆",
-                words(&["你", "吃", "過", "犯了", "蟆"]),
-                50.5,
-            ),
-            (
-                "妳吃過犯了嗎",
-                words(&["妳", "吃", "過", "犯了", "嗎"]),
-                50.9,
-            ),
-            (
-                "妳吃過犯了嘛",
-                words(&["妳", "吃", "過", "犯了", "嘛"]),
-                51.0,
-            ),
-            (
-                "你痴過犯了嗎",
-                words(&["你", "痴", "過", "犯了", "嗎"]),
-                52.0,
-            ),
-            (
-                "擬吃過犯了嗎",
-                words(&["擬", "吃", "過", "犯了", "嗎"]),
-                52.2,
-            ),
-            (
-                "你癡過犯了嗎",
-                words(&["你", "癡", "過", "犯了", "嗎"]),
-                52.3,
-            ),
-            (
-                "你吃過放了嗎",
-                words(&["你", "吃", "過", "放了", "嗎"]),
-                53.7,
-            ),
-            (
-                "你吃過飯了嗎",
-                words(&["你", "吃", "過", "飯", "了", "嗎"]),
-                53.9,
-            ),
-            ("你吃過", words(&["你", "吃", "過"]), 60.0),
-        ];
-        let sentences: Vec<Sentence> = pool
-            .iter()
-            .map(|(text, bounds, cost)| Sentence {
-                text,
-                bounds,
-                cost: *cost,
-            })
-            .collect();
-        let bounds = words(&["你", "吃", "過", "犯了", "嗎"]);
-        let base = Sentence {
-            text: "你吃過犯了嗎",
-            bounds: &bounds,
-            cost: 49.1,
-        };
-        let picked: Vec<&str> = diverse(&base, &sentences, 6)
-            .into_iter()
-            .map(|i| pool[i].0)
-            .collect();
-        assert_eq!(
-            picked,
-            [
-                "你吃過犯了嘛",
-                "妳吃過犯了嗎",
-                "你痴過犯了嗎",
-                "你吃過放了嗎",
-                "你吃過飯了嗎",
-                "妳吃過犯了嘛",
-            ]
+    fn a_word_split_into_characters_reaches_the_model_past_tied_endings() {
+        let mut e = engine_with(LEX_CROWD, EngineConfig::default());
+        type_str(&mut e, "ru.453ru4");
+        let job = last_job(&mut e);
+        let ending = job.candidates[0].chars().last().unwrap();
+        assert!(job.candidates[0].starts_with("舊址"));
+        assert!(
+            job.candidates.iter().any(|c| *c == format!("就只{ending}")),
+            "{:?}",
+            job.candidates
         );
-        assert!(diverse(&base, &sentences, 0).is_empty());
     }
 
     #[test]
-    fn tied_readings_at_one_spot_all_reach_the_model() {
-        let words = |w: &[&str]| -> Vec<usize> { char_bounds(w.iter().copied()) };
-        let pool = [
-            ("一共是250原", words(&["一共是", "250", "原"]), 24.68),
-            ("一共是250園", words(&["一共是", "250", "園"]), 24.69),
-            ("一共是250元", words(&["一共是", "250", "元"]), 24.69),
-            ("一共是250源", words(&["一共是", "250", "源"]), 26.54),
-            ("一共識250員", words(&["一", "共識", "250", "員"]), 27.90),
-            ("一共事250員", words(&["一", "共事", "250", "員"]), 27.90),
-            ("一共識250原", words(&["一", "共識", "250", "原"]), 27.95),
-        ];
-        let sentences: Vec<Sentence> = pool
-            .iter()
-            .map(|(text, bounds, cost)| Sentence {
-                text,
-                bounds,
-                cost: *cost,
+    fn an_accepted_edit_is_refined_a_bounded_number_of_times() {
+        let mut e = engine_with(LEX_CROWD, EngineConfig::default());
+        type_str(&mut e, "ru.453ru4");
+        let mut job = last_job(&mut e);
+        for _ in 0..REFINE_ROUNDS {
+            let best = job.candidates.iter().position(|c| c != &job.candidates[0]);
+            assert!(
+                e.apply_llm(LlmResult {
+                    best,
+                    ..LlmResult::empty(&job)
+                })
+                .is_some()
+            );
+            job = last_job(&mut e);
+            assert_eq!(job.candidates[0], e.composition(CTX));
+        }
+        let best = job.candidates.iter().position(|c| c != &job.candidates[0]);
+        assert!(
+            e.apply_llm(LlmResult {
+                best,
+                ..LlmResult::empty(&job)
             })
-            .collect();
-        let bounds = words(&["一共是", "250", "員"]);
-        let base = Sentence {
-            text: "一共是250員",
-            bounds: &bounds,
-            cost: 24.63,
-        };
-        let picked: Vec<&str> = diverse(&base, &sentences, 4)
-            .into_iter()
-            .map(|i| pool[i].0)
-            .collect();
-        assert_eq!(
-            picked,
-            ["一共是250原", "一共是250園", "一共是250元", "一共識250原"]
+            .is_some()
         );
+        assert!(
+            !e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))),
+            "修正輪數應有上限"
+        );
+    }
+
+    #[test]
+    fn a_new_key_resets_the_refinement_rounds() {
+        let mut e = engine_with(LEX_CROWD, EngineConfig::default());
+        type_str(&mut e, "ru.453");
+        for _ in 0..REFINE_ROUNDS {
+            let job = last_job(&mut e);
+            let best = job.candidates.iter().position(|c| c != &job.candidates[0]);
+            e.apply_llm(LlmResult {
+                best,
+                ..LlmResult::empty(&job)
+            });
+        }
+        type_str(&mut e, "ru4");
+        let job = last_job(&mut e);
+        let best = job.candidates.iter().position(|c| c != &job.candidates[0]);
+        assert!(
+            e.apply_llm(LlmResult {
+                best,
+                ..LlmResult::empty(&job)
+            })
+            .is_some()
+        );
+        assert!(e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
     }
 
     #[test]
@@ -3033,13 +2995,18 @@ mod tests {
     fn llm_can_change_several_words_and_backspace_reverts_all() {
         let mut e = engine_with(LEX_SPLIT, EngineConfig::default());
         type_str(&mut e, "su3cl3");
-        let job = last_job(&mut e);
-        let best = job.candidates.iter().position(|c| c == "妳郝");
-        let res = LlmResult {
-            best,
-            ..LlmResult::empty(&job)
-        };
-        assert!(e.apply_llm(res).is_some());
+        for want in ["妳好", "妳郝"] {
+            let job = last_job(&mut e);
+            let best = job.candidates.iter().position(|c| c == want);
+            assert!(best.is_some(), "候選應包含 {want}：{:?}", job.candidates);
+            assert!(
+                e.apply_llm(LlmResult {
+                    best,
+                    ..LlmResult::empty(&job)
+                })
+                .is_some()
+            );
+        }
         assert_eq!(e.composition(CTX), "妳郝");
 
         named(&mut e, NamedKey::Backspace);
