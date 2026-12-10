@@ -127,8 +127,7 @@ mod tests {
 
     #[test]
     fn each_switch_can_be_flipped() {
-        let (s, problems) =
-            parse("wrong_tones=false\n# 註解\ntypo_fixing = 1 # 行尾註解\n");
+        let (s, problems) = parse("wrong_tones=false\n# 註解\ntypo_fixing = 1 # 行尾註解\n");
         assert!(problems.is_empty());
         assert_eq!(
             s,

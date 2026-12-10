@@ -479,7 +479,10 @@ impl LanguageModel for LlamaModel {
             .max(1)
             .min(prefix.len());
         let base = prefix[..keep].to_vec();
-        if joints.iter().any(|j| j.len() < keep || j[..keep] != base[..]) {
+        if joints
+            .iter()
+            .any(|j| j.len() < keep || j[..keep] != base[..])
+        {
             return None;
         }
         self.sync_main(&base)?;

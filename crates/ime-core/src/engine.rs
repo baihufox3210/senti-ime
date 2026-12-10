@@ -1184,7 +1184,9 @@ impl Engine {
         let syllables = |from: usize, to: usize| {
             spans
                 .iter()
-                .filter(|sp| matches!(sp.kind, SpanKind::Zhuyin(_)) && from <= sp.start && sp.end <= to)
+                .filter(|sp| {
+                    matches!(sp.kind, SpanKind::Zhuyin(_)) && from <= sp.start && sp.end <= to
+                })
                 .count()
         };
         for (b, e) in absorbed {
@@ -2882,7 +2884,11 @@ mod tests {
         type_str(&mut e, "tj/6");
         pick_auto(&mut e, "崇");
         type_str(&mut e, "vup ");
-        assert!(e.composition(CTX).starts_with('崇'), "{}", e.composition(CTX));
+        assert!(
+            e.composition(CTX).starts_with('崇'),
+            "{}",
+            e.composition(CTX)
+        );
     }
 
     const LEX_JIA: &str = "家\tㄐㄧㄚ\t20\n加\tㄐㄧㄚ\t10\n劇\tㄐㄩˋ\t10\n具\tㄐㄩˋ\t10\n\
@@ -2904,7 +2910,11 @@ mod tests {
         type_str(&mut e, "1u/4");
         assert_eq!(e.composition(CTX), "並");
         type_str(&mut e, "cl");
-        assert!(e.composition(CTX).starts_with('並'), "{}", e.composition(CTX));
+        assert!(
+            e.composition(CTX).starts_with('並'),
+            "{}",
+            e.composition(CTX)
+        );
         type_str(&mut e, "4");
         assert_eq!(e.composition(CTX), "病號");
     }

@@ -220,9 +220,7 @@ impl PairTable {
             return 0.0;
         };
         let key = (u64::from(a) << 32) | u64::from(b);
-        self.keys
-            .binary_search(&key)
-            .map_or(0.0, |i| self.bonus[i])
+        self.keys.binary_search(&key).map_or(0.0, |i| self.bonus[i])
     }
 
     pub fn len(&self) -> usize {

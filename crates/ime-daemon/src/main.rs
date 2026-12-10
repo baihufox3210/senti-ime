@@ -348,7 +348,11 @@ impl ConfigWatch {
         let stamp = modified(&path);
         let (settings, mut problems) = config::load(&path);
         let (weights, weight_problems) = config::load_weights(&weights_path);
-        problems.extend(weight_problems.into_iter().map(|p| format!("{WEIGHTS_FILE}：{p}")));
+        problems.extend(
+            weight_problems
+                .into_iter()
+                .map(|p| format!("{WEIGHTS_FILE}：{p}")),
+        );
         let watch = ConfigWatch {
             weights: Mutex::new((Arc::new(weights), modified(&weights_path))),
             weights_path,
