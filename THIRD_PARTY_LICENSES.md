@@ -100,7 +100,6 @@ for k, v in c.most_common(): print(v, k)"
 |---|---|
 | libchewing-data | License header of the downloaded `tsi.csv` |
 | FrequencyWords | Repository README via web search |
-| Qwen3.5-0.8B | Hugging Face page of the upstream model |
 | llama.cpp | Repository page via web search |
 | Rust crates | `cargo metadata` on `Cargo.lock` |
 | Qt 6, fcitx5 | Not checked at the source; taken from general knowledge |

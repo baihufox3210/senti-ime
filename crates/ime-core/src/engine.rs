@@ -176,7 +176,7 @@ impl CtxState {
             .iter()
             .filter(|g| g.kind == SegKind::Zh && !g.pending)
             .map(|g| self.seg_text(g))
-            .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_ascii()))
+            .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_ascii()) && !is_zhuyin_text(t))
             .collect()
     }
 
@@ -201,7 +201,7 @@ impl CtxState {
         };
         let mut run = Vec::new();
         for g in &self.segments {
-            if g.kind == SegKind::Zh && !g.pending && g.locked {
+            if g.kind == SegKind::Zh && !g.pending && g.locked && !is_zhuyin_text(&g.text) {
                 run.push(g);
             } else {
                 flush(&mut run);
@@ -577,6 +577,31 @@ fn char_bounds<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<usize> {
         .collect()
 }
 
+fn is_zhuyin_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{3105}'..='\u{312F}').contains(&c) || "ˊˇˋ˙".contains(c))
+}
+
+fn with_zhuyin(mut cands: Vec<Candidate>, sp: Option<&Span>) -> Vec<Candidate> {
+    if let Some(Span {
+        start,
+        end,
+        kind: SpanKind::Zhuyin(y),
+    }) = sp
+    {
+        let text = y.to_string();
+        if !cands.iter().any(|c| c.text == text) {
+            cands.push(Candidate {
+                text,
+                raw: *start..*end,
+                syllables: 1,
+                cost: f32::INFINITY,
+            });
+        }
+    }
+    cands
+}
+
 fn single_chars(cands: Vec<Candidate>) -> Vec<Candidate> {
     cands.into_iter().filter(|c| c.syllables == 1).collect()
 }
@@ -924,12 +949,13 @@ impl Engine {
     }
 
     fn cands_after_cursor(s: &CtxState, lex: &dyn Lexicon, en: &EnglishLexicon) -> Vec<Candidate> {
-        if s.zh_spans().any(|sp| sp.start == s.cursor) {
-            return Self::rank_by_context(
+        if let Some(sp) = s.zh_spans().find(|sp| sp.start == s.cursor) {
+            let zh = Self::rank_by_context(
                 s,
                 lex,
                 single_chars(s.decoder.candidates_at(&s.spans, lex, s.cursor)),
             );
+            return with_zhuyin(zh, Some(sp));
         }
         s.en_word(|g| g.raw.start == s.cursor)
             .map(|g| Self::english_word_cands(g, en))
@@ -940,14 +966,15 @@ impl Engine {
         if let Some(g) = s.en_word(|g| g.raw.end == s.cursor) {
             return Self::english_word_cands(g, en);
         }
-        if !s.zh_spans().any(|sp| sp.end == s.cursor) {
+        let Some(sp) = s.zh_spans().find(|sp| sp.end == s.cursor) else {
             return Vec::new();
-        }
+        };
         let zh = Self::rank_by_context(
             s,
             lex,
             single_chars(s.decoder.candidates_ending_at(&s.spans, lex, s.cursor)),
         );
+        let zh = with_zhuyin(zh, Some(sp));
         let Some(run) = s.pending_letter_run() else {
             return zh;
         };
@@ -1048,7 +1075,7 @@ impl Engine {
         s.cand = None;
         s.last_auto = None;
         let zhuyin = s.zhuyin_of(&c.raw);
-        if !zhuyin.is_empty() {
+        if !zhuyin.is_empty() && !is_zhuyin_text(&c.text) {
             let (program, record) = s.meta();
             self.effects.push(Effect::CandidateChosen {
                 ctx,
@@ -2601,15 +2628,38 @@ mod tests {
         type_str(&mut e, "wu0 fu4");
         assert_eq!(segment_texts(&e), ["天氣"]);
         let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_items(&r), ["氣", "器"]);
+        assert_eq!(candidate_items(&r), ["氣", "器", "ㄑㄧˋ"]);
         named(&mut e, NamedKey::Escape);
         named(&mut e, NamedKey::Left);
         let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_items(&r), ["氣", "器"]);
+        assert_eq!(candidate_items(&r), ["氣", "器", "ㄑㄧˋ"]);
         named(&mut e, NamedKey::Escape);
         named(&mut e, NamedKey::Home);
         let r = named(&mut e, NamedKey::Down);
-        assert_eq!(candidate_items(&r), ["天", "添"]);
+        assert_eq!(candidate_items(&r), ["天", "添", "ㄊㄧㄢ"]);
+    }
+
+    #[test]
+    fn the_zhuyin_itself_can_be_picked_and_is_kept_out_of_history() {
+        let mut e = engine_with(LEX_WORD, EngineConfig::default());
+        type_str(&mut e, "wu0 fu4");
+        named(&mut e, NamedKey::Down);
+        type_str(&mut e, "3");
+        assert_eq!(e.composition(CTX), "天ㄑㄧˋ");
+        let r = named(&mut e, NamedKey::Enter);
+        assert_eq!(commits(&r), ["天ㄑㄧˋ"]);
+        let effects = e.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|f| matches!(f, Effect::CandidateChosen { .. }))
+        );
+        let words = effects.iter().find_map(|f| match f {
+            Effect::Committed { words, .. } => Some(words.clone()),
+            _ => None,
+        });
+        assert_eq!(words, Some(vec!["天".to_string()]));
+        assert!(e.ctxs[&CTX].learned_words(&*lex(LEX_WORD)).is_empty());
     }
 
     const LEX_HOMOPHONES: &str =

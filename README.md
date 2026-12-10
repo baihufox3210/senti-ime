@@ -71,7 +71,7 @@ Put the language model at `~/.local/share/senti-ime/models/model.gguf`. Use `sen
 | Zhuyin keys (Dachen) | Type Zhuyin; pressing a tone key converts the syllable to Chinese |
 | Uppercase letter | Force English |
 | `Tab` | Toggle the word before the cursor between Chinese and English; after punctuation, toggle full-width/half-width |
-| `↓` | Open candidates (Chinese or English): with the cursor at the end it selects the word before the cursor, elsewhere the word after it. Choose with `1`–`9`, Space or `Enter`; `PageUp`/`PageDown` change page |
+| `↓` | Open candidates (Chinese or English): with the cursor at the end it selects the word before the cursor, elsewhere the word after it. The last Chinese candidate is the Zhuyin itself (such as ㄅㄚˋ), for typing the symbols; it is not recorded in the input history. Choose with `1`–`9`, Space or `Enter`; `PageUp`/`PageDown` change page |
 | `←` `→` (in candidates) | Previous/next page; the top of the window shows "page a/b". `↑` `↓` move the highlight one by one |
 | `←` `→` `Home` `End` | Move the cursor by syllable (when candidates are closed) |
 | `→` (at the end) | Accept the gray hint |
@@ -172,7 +172,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 
-IME_LLAMA_MODEL=$PWD/data/models/Qwen3.5-0.8B-Q8_0.gguf \
+IME_LLAMA_MODEL=$PWD/dist/arch/senti-ime-v2-0.26B-Q4_K_M-4bc4ea9.gguf \
   cargo test --release -p ime-predictor --features llama -- --ignored --test-threads=1
 
 IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv cargo run -p ime-cli -- nbest 3 su3cl3
@@ -218,4 +218,4 @@ Data used in addition:
 
 - The Chinese lexicon is converted from [libchewing-data](https://github.com/chewing/libchewing-data), LGPL-2.1-or-later, Copyright (c) libchewing Core Team. It is not compiled into the program and is downloaded only at install or packaging time.
 - The English word list is converted from [FrequencyWords](https://github.com/hermitdave/FrequencyWords), CC-BY-SA-4.0, Copyright (c) Hermit Dave. It is likewise downloaded only at install or packaging time.
-- The language model [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF), Apache-2.0.
+- The language model [senti-ime-v2-0.26B](https://huggingface.co/baihufox/senti-ime-v2-0.26B), CC-BY-NC-SA-4.0 (non-commercial use only). It is trained from scratch and is not derived from Qwen weights.
