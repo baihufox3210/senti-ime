@@ -41,7 +41,7 @@ Nothing in the first three rows is compiled into a binary. The program reads the
 - **File**: `bigram.tsv`, about 1.6 million word pairs with a log-ratio bonus. The PKGBUILD pins it by SHA-256 and keeps only the pairs with a bonus of at least 3 (about 400,000), packaged as `/usr/share/senti-ime/bigram.tsv`. Replaying the author's own typing history showed the smaller pairs did not help.
 - **What it contains**: only counts-derived numbers for pairs of lexicon words. It holds no sentences and no text from the corpus beyond the two words of each pair.
 - **Built from**: native Traditional Chinese web text (the zh-TW C4 corpus, ODC-By 1.0, which asks for attribution) and chat-style text written by Qwen models (Apache-2.0) and by Claude. Taiwan-Text-Excellence-2B is deliberately left out because it forbids commercial use.
-- **Not reproducible from this repository**: the corpus is several gigabytes and lives outside it, so the file is kept in `dist/arch/` as a pinned source and is not committed.
+- **Not reproducible from this repository**: the corpus is several gigabytes and lives outside it, so the file is not committed. It is published as an asset of the GitHub release `data-bigram-19214bc`, which the PKGBUILD downloads and checks by SHA-256.
 
 ### Language model
 

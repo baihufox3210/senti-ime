@@ -6,7 +6,7 @@ arch=('x86_64')
 url='https://github.com/baihufox3210/senti-ime'
 license=('MIT' 'LGPL-2.1-or-later' 'CC-BY-SA-4.0' 'CC-BY-NC-SA-4.0')
 depends=('fcitx5' 'gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'vulkan-icd-loader')
-makedepends=('cargo' 'clang' 'cmake' 'python' 'shaderc' 'vulkan-headers')
+makedepends=('cargo' 'clang' 'cmake' 'python' 'shaderc' 'spirv-headers' 'vulkan-headers')
 optdepends=('vulkan-driver: run the language model on the GPU')
 options=('!lto' '!debug' '!strip')
 install=senti-ime.install
@@ -21,7 +21,7 @@ source=("tsi-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing
         "word-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/word.csv"
         "en_50k-${_freqwords:0:7}.txt::https://raw.githubusercontent.com/hermitdave/FrequencyWords/$_freqwords/content/2018/en/en_50k.txt"
         "$_model-${_model_rev:0:7}.gguf::https://huggingface.co/baihufox/senti-ime-v2-0.26B/resolve/$_model_rev/$_model.gguf"
-        "bigram-$_bigram.tsv")
+        "bigram-$_bigram.tsv::https://github.com/baihufox3210/senti-ime/releases/download/data-bigram-$_bigram/bigram-$_bigram.tsv")
 sha256sums=('c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428'
             'da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a'
             '5351ff405b1126ef555791dd4d9798a48e3e9a501a9fc481a9da957752cfb458'

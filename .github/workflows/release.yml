@@ -1,0 +1,49 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git github-cli
+      - uses: actions/checkout@v4
+      - name: Check the tag against pkgver
+        if: github.ref_type == 'tag'
+        run: |
+          pkgver=$(sed -n 's/^pkgver=//p' dist/arch/PKGBUILD)
+          if [ "v$pkgver" != "$GITHUB_REF_NAME" ]; then
+            echo "標籤 $GITHUB_REF_NAME 與 PKGBUILD 的 pkgver=$pkgver 不一致" >&2
+            exit 1
+          fi
+      - name: Build the package
+        run: |
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          cd dist/arch
+          sudo -u builder makepkg -s --noconfirm
+          mv senti-ime-*.pkg.tar.zst senti-ime-x86_64.pkg.tar.zst
+          sha256sum senti-ime-x86_64.pkg.tar.zst >SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: senti-ime-x86_64
+          path: |
+            dist/arch/senti-ime-x86_64.pkg.tar.zst
+            dist/arch/SHA256SUMS
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/arch/senti-ime-x86_64.pkg.tar.zst dist/arch/SHA256SUMS

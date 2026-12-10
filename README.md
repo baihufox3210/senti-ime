@@ -27,14 +27,26 @@ A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the D
 
 ### Arch Linux (recommended)
 
+Download the prebuilt package from the latest release and install it:
+
+```sh
+curl -LO https://github.com/baihufox3210/senti-ime/releases/latest/download/senti-ime-x86_64.pkg.tar.zst
+curl -LO https://github.com/baihufox3210/senti-ime/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS
+sudo pacman -U senti-ime-x86_64.pkg.tar.zst
+systemctl --user enable --now senti-ime-daemon
+fcitx5 -rd
+```
+
+Then add the "Senti 注音" input method in the fcitx5 configuration (`fcitx5-configtool`). To upgrade, run the same `curl` and `pacman -U` commands again and restart the daemon with `systemctl --user restart senti-ime-daemon`.
+
+To build the package yourself instead:
+
 ```sh
 git clone https://github.com/baihufox3210/senti-ime.git
 cd senti-ime/dist/arch
 makepkg -si
-systemctl --user enable --now senti-ime-daemon
 ```
-
-Then add the "Senti 注音" input method in the fcitx5 configuration.
 
 The package contains the daemon (with llama.cpp and Vulkan GPU support), the fcitx5 addon, the systemd user service, the Chewing lexicon and the English word list (downloaded from libchewing-data and FrequencyWords at build time and converted), and the language model senti-ime-v2-0.26B Q4_K_M (about 170 MB, CC-BY-NC-SA-4.0, non-commercial use only). Every download is pinned to a fixed version and verified by SHA-256.
 
@@ -209,6 +221,17 @@ IME_LLAMA_MODEL=/usr/share/senti-ime/models/model.gguf \
 | `ime-cli` | Command-line tool: decode, list candidates, run the eval set |
 | `shells/fcitx5` | fcitx5 addon (C++) |
 | `shells/manager` | Personal dictionary and input test window (Qt 6/QML) |
+
+### Releases
+
+Pushing a tag `v<version>` that matches `pkgver` in `dist/arch/PKGBUILD` makes the `release` workflow build the package in an Arch Linux container and publish it with its checksum as a GitHub release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Running the workflow by hand from the Actions page builds the package without publishing it and keeps it as a workflow artifact. The corpus word-pair table is not in the repository; the PKGBUILD downloads it from the release `data-bigram-<hash>`.
 
 ## License
 
