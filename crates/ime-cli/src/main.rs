@@ -51,6 +51,7 @@ const USAGE: &str = "\
   IME_ENGLISH      英文字表路徑，未設定時使用內建範例
   IME_BIGRAM       語料詞 bigram 加分檔（前詞<TAB>後詞<TAB>加分），未設定時不使用
   IME_LLAMA_MODEL  --llm 使用的 GGUF 模型
+  IME_LLAMA_LOG    設定後顯示 llama.cpp 的日誌（預設靜音）
   IME_SWITCH_MARGIN   覆寫語言模型切換門檻
   IME_COST_WEIGHT     覆寫切換門檻中解碼成本差的權重
   IME_GHOST_MIN_PROB  覆寫幽靈文字的機率門檻";

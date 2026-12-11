@@ -125,13 +125,16 @@ Daemon options (`senti-ime-daemon --help`):
 | Option | Description |
 |---|---|
 | `--lexicon FILE` | Chinese lexicon |
+| `--bigram FILE` | Corpus word-pair bonuses (optional; without it only your own word pairs are used) |
 | `--english FILE` | English word list |
-| `--model FILE` | GGUF language model (or the environment variable `IME_LLAMA_MODEL`) |
+| `--model FILE` | GGUF language model (or the environment variable `IME_LLAMA_MODEL`). Set `IME_LLAMA_LOG` to any value to show llama.cpp's log, which is silent by default |
 | `--llm-threads N` | Threads used by the language model |
 | `--gpu-layers N` | Model layers placed on the GPU (Vulkan builds; all by default, `0` for CPU only). Without a usable GPU the model runs on the CPU |
 | `--llm-idle SECS` | Unload the language model after this many idle seconds to free memory; it reloads in the background when typing resumes (default `300`, `0` keeps it loaded) |
+| `--endpoint PATH` | IPC address |
 | `--no-llm` | Disable the language model |
 | `--no-history` | Disable input history |
+| `--no-harden` | Keep core dumps and ptrace enabled (for debugging) |
 
 To change the systemd service arguments, run `systemctl --user edit senti-ime-daemon`.
 
@@ -169,6 +172,7 @@ The daemon looks for these files in `~/.local/share/senti-ime/` and then `/usr/s
 |---|---|---|
 | `lexicon.tsv` | Chinese lexicon: `word<TAB>zhuyin<TAB>frequency` | Built-in sample (a few dozen words) |
 | `english.txt` | English word list: one word per line, optional `<TAB>frequency` | Built-in sample (a few dozen words) |
+| `bigram.tsv` | Corpus word-pair bonuses: `previous<TAB>next<TAB>bonus` | Not used |
 | `models/model.gguf` | Language model | Language model disabled |
 
 See `data/zh/lexicon.sample.tsv` and `data/en/words.sample.txt` for the formats.
@@ -192,6 +196,8 @@ IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv cargo run -p ime-cli -- nbest 3
 IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv IME_ENGLISH=~/.local/share/senti-ime/english.txt \
   cargo run --release -p ime-cli -- eval eval/homophones.tsv
 ```
+
+`ime-cli` reads `IME_LEXICON`, `IME_ENGLISH` and `IME_BIGRAM` (corpus word-pair bonuses, optional) for the data files, `IME_LLAMA_MODEL` for `--llm`, and `IME_LLAMA_LOG` to show llama.cpp's log. `IME_SWITCH_MARGIN`, `IME_COST_WEIGHT` and `IME_GHOST_MIN_PROB` override the model thresholds for tuning (see `ime-cli --help`).
 
 The eval files are `keys<TAB>expected text[<TAB>text before the cursor]`. `eval/cases.tsv` and `eval/homophones.tsv` only hold cases that pass and guard against regressions; `eval/hard.tsv` lists everyday sentences the decoder alone still gets wrong, to track progress. Add `--llm` to run the cases through the full input engine with the language model:
 
@@ -227,8 +233,8 @@ IME_LLAMA_MODEL=/usr/share/senti-ime/models/model.gguf \
 Pushing a tag `v<version>` that matches `pkgver` in `dist/arch/PKGBUILD` makes the `release` workflow build the package in an Arch Linux container and publish it with its checksum as a GitHub release:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 Running the workflow by hand from the Actions page builds the package without publishing it and keeps it as a workflow artifact. The corpus word-pair table is not in the repository; the PKGBUILD downloads it from the release `data-bigram-<hash>`.
