@@ -50,6 +50,12 @@ enum {
 #define IME_ACT_CANDS_END 7
 #define IME_ACT_NOTICE 8
 
+#define IME_MODEL_DISABLED 0
+#define IME_MODEL_LOADING 1
+#define IME_MODEL_READY 2
+#define IME_MODEL_IDLE 3
+#define IME_MODEL_FAILED 4
+
 typedef struct ImeClient ImeClient;
 
 typedef struct {
@@ -63,6 +69,9 @@ typedef void (*ImeActionFn)(void *user, const ImeAction *action);
 
 typedef void (*ImeWordFn)(void *user, const char *zhuyin, const char *text, uint32_t count,
                           int manual);
+
+typedef void (*ImeModelFn)(void *user, const char *path, uint32_t state, const char *device,
+                           const char *error, int locked);
 
 ImeClient *ime_client_new(const char *endpoint_or_null);
 void ime_client_free(ImeClient *c);
@@ -84,6 +93,8 @@ int ime_admin_add(ImeClient *c, const char *zhuyin, const char *text);
 int ime_admin_forget(ImeClient *c, const char *text);
 int ime_admin_forget_learned(ImeClient *c);
 int ime_admin_clear_history(ImeClient *c);
+int ime_admin_model_status(ImeClient *c, ImeModelFn f, void *user);
+int ime_admin_set_model(ImeClient *c, const char *path);
 const char *ime_admin_error(ImeClient *c);
 
 #ifdef __cplusplus

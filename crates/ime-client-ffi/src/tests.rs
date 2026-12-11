@@ -500,3 +500,80 @@ fn c_api_lists_words_and_exposes_the_last_error() {
     }
     assert_eq!(unsafe { ime_admin_forget_learned(std::ptr::null_mut()) }, 0);
 }
+
+type ModelSeen = Vec<(String, u32, String, String, bool)>;
+
+extern "C" fn collect_model(
+    user: *mut c_void,
+    path: *const c_char,
+    state: u32,
+    device: *const c_char,
+    error: *const c_char,
+    locked: c_int,
+) {
+    let out = unsafe { &mut *(user as *mut ModelSeen) };
+    out.push((
+        unsafe { text(path) },
+        state,
+        unsafe { text(device) },
+        unsafe { text(error) },
+        locked != 0,
+    ));
+}
+
+#[test]
+fn c_api_reports_and_switches_the_model() {
+    let d = Dir::new();
+    let ep = d.endpoint();
+    let seen = admin_server(&ep, |req| match req {
+        AdminReq::ModelStatus => vec![Frame::AdminReply {
+            id: 0,
+            reply: AdminReply::Model(ModelInfo {
+                path: "/m/模型.gguf".into(),
+                state: ModelState::Idle,
+                device: "CPU".into(),
+                error: String::new(),
+                locked: false,
+            }),
+        }],
+        AdminReq::SetModel { path } if path.is_empty() => vec![Frame::AdminReply {
+            id: 0,
+            reply: AdminReply::Error("已用 --no-llm 停用語言模型".into()),
+        }],
+        _ => vec![done()],
+    });
+    let ep_c = CString::new(ep).unwrap();
+    unsafe {
+        let c = ime_client_new(ep_c.as_ptr());
+        let mut got = ModelSeen::new();
+        assert_eq!(
+            ime_admin_model_status(c, collect_model, (&mut got as *mut ModelSeen).cast()),
+            1
+        );
+        assert_eq!(
+            got,
+            vec![(
+                "/m/模型.gguf".to_string(),
+                IME_MODEL_IDLE,
+                "CPU".to_string(),
+                String::new(),
+                false
+            )]
+        );
+        let path = CString::new("/m/other.gguf").unwrap();
+        assert_eq!(ime_admin_set_model(c, path.as_ptr()), 1);
+        assert_eq!(ime_admin_set_model(c, c"".as_ptr()), 0);
+        assert_eq!(
+            CStr::from_ptr(ime_admin_error(c)).to_str().unwrap(),
+            "已用 --no-llm 停用語言模型"
+        );
+        ime_client_free(c);
+    }
+    assert_eq!(seen.recv().unwrap(), AdminReq::ModelStatus);
+    assert_eq!(
+        seen.recv().unwrap(),
+        AdminReq::SetModel {
+            path: "/m/other.gguf".into()
+        }
+    );
+}

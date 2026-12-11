@@ -188,6 +188,8 @@ pub enum AdminReq {
     AddWord { zhuyin: String, text: String },
     ForgetLearned,
     ClearHistory,
+    ModelStatus,
+    SetModel { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,11 +200,58 @@ pub struct WordInfo {
     pub manual: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    Disabled,
+    Loading,
+    Ready,
+    Idle,
+    Failed,
+}
+
+impl ModelState {
+    fn tag(self) -> u8 {
+        match self {
+            ModelState::Disabled => 0,
+            ModelState::Loading => 1,
+            ModelState::Ready => 2,
+            ModelState::Idle => 3,
+            ModelState::Failed => 4,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, ProtoError> {
+        Ok(match tag {
+            0 => ModelState::Disabled,
+            1 => ModelState::Loading,
+            2 => ModelState::Ready,
+            3 => ModelState::Idle,
+            4 => ModelState::Failed,
+            t => {
+                return Err(ProtoError::UnknownTag {
+                    field: "模型狀態",
+                    tag: t,
+                });
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub path: String,
+    pub state: ModelState,
+    pub device: String,
+    pub error: String,
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminReply {
     Words { total: u32, words: Vec<WordInfo> },
     Done,
     Error(String),
+    Model(ModelInfo),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,6 +613,11 @@ impl Frame {
                     }
                     AdminReq::ForgetLearned => w.u8(4),
                     AdminReq::ClearHistory => w.u8(5),
+                    AdminReq::ModelStatus => w.u8(6),
+                    AdminReq::SetModel { path } => {
+                        w.u8(7);
+                        w.str(path)?;
+                    }
                 }
             }
             Frame::AdminReply { id, reply } => {
@@ -586,6 +640,14 @@ impl Frame {
                     AdminReply::Error(msg) => {
                         w.u8(3);
                         w.str(msg)?;
+                    }
+                    AdminReply::Model(m) => {
+                        w.u8(4);
+                        w.str(&m.path)?;
+                        w.u8(m.state.tag());
+                        w.str(&m.device)?;
+                        w.str(&m.error)?;
+                        w.bool(m.locked);
                     }
                 }
             }
@@ -668,6 +730,8 @@ impl Frame {
                     },
                     4 => AdminReq::ForgetLearned,
                     5 => AdminReq::ClearHistory,
+                    6 => AdminReq::ModelStatus,
+                    7 => AdminReq::SetModel { path: r.str()? },
                     t => {
                         return Err(ProtoError::UnknownTag {
                             field: "管理指令",
@@ -701,6 +765,13 @@ impl Frame {
                     }
                     2 => AdminReply::Done,
                     3 => AdminReply::Error(r.str()?),
+                    4 => AdminReply::Model(ModelInfo {
+                        path: r.str()?,
+                        state: ModelState::from_tag(r.u8()?)?,
+                        device: r.str()?,
+                        error: r.str()?,
+                        locked: r.bool()?,
+                    }),
                     t => {
                         return Err(ProtoError::UnknownTag {
                             field: "管理回應",

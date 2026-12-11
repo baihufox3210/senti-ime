@@ -115,6 +115,7 @@ fn shared() -> (Arc<Shared>, PredictorWorker) {
         history: None,
         notices: Mutex::new(Vec::new()),
         config: None,
+        model: None,
     });
     (shared, worker)
 }
@@ -672,6 +673,7 @@ fn settings_are_reapplied_when_the_config_file_changes() {
         history: None,
         notices: Mutex::new(Vec::new()),
         config: Some(watch),
+        model: None,
     };
     lock(&shared.engine).handle(ShellMsg::FocusIn {
         ctx: 1,
@@ -741,6 +743,7 @@ fn admin_requests_reach_the_worker_over_a_connection() {
         history: Some(tx.clone()),
         notices: Mutex::new(Vec::new()),
         config: None,
+        model: None,
     });
     let (mut client, handle) = spawn_client(&shared);
     write_frame(

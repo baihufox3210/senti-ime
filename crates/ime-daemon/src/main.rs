@@ -9,8 +9,7 @@ use ime_core::{Dachen, Effect, Engine, EngineConfig, EnglishLexicon, MemLexicon}
 use ime_history::{FileStore, HistoryEvent, PrivacyPolicy, Recorder};
 use ime_platform::{FileKeyStore, harden_process, paths, transport};
 use ime_predictor::{
-    LanguageModel, ModelSource, NullModel, Predictor, PredictorConfig, PredictorHandle,
-    PredictorWorker,
+    LanguageModel, NullModel, Predictor, PredictorConfig, PredictorHandle, PredictorWorker,
 };
 use ime_protocol::{
     Action, AdminReply, AdminReq, CtxId, Frame, MAX_WORDS, ShellMsg, WordInfo, caps, read_frame,
@@ -46,8 +45,6 @@ const PRUNE_CHECK: Duration = Duration::from_secs(600);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
 const WORD_MAX_CHARS: usize = 6;
-#[cfg(feature = "llama")]
-const MODEL_FILE: &str = "models/model.gguf";
 
 const USAGE: &str = "\
 用法：senti-ime-daemon [選項]
@@ -72,6 +69,8 @@ macro_rules! log {
         eprintln!("[senti-ime] {}", format_args!($($t)*))
     };
 }
+
+mod model;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -241,69 +240,56 @@ fn open_history() -> Option<Recorder> {
     Some(rec)
 }
 
-fn load_model(args: &Args) -> Box<dyn LanguageModel> {
+fn model_ctl(args: &Args) -> Option<Arc<model::ModelCtl>> {
     if args.no_llm {
-        return Box::new(NullModel);
-    }
-    #[cfg(feature = "llama")]
-    {
-        use ime_predictor::llama::{LlamaConfig, LlamaModel};
-        let path = args
-            .model
-            .clone()
-            .or_else(|| std::env::var_os("IME_LLAMA_MODEL").map(PathBuf::from))
-            .or_else(|| paths::find_data(MODEL_FILE));
-        match path {
-            Some(p) => {
-                let mut cfg = LlamaConfig::new(&p);
-                if let Some(n) = args.llm_threads {
-                    cfg.n_threads = n;
-                }
-                if let Some(n) = args.gpu_layers {
-                    cfg.n_gpu_layers = n;
-                }
-                let loaded = LlamaModel::load(&cfg).or_else(|e| {
-                    if cfg.n_gpu_layers == 0 {
-                        return Err(e);
-                    }
-                    log!("用顯卡載入模型失敗，改用 CPU：{e}");
-                    cfg.n_gpu_layers = 0;
-                    LlamaModel::load(&cfg)
-                });
-                match loaded {
-                    Ok(m) => {
-                        log!("語言模型：{}（{}）", p.display(), m.device());
-                        return Box::new(m);
-                    }
-                    Err(e) => log!("載入模型 {} 失敗，停用語言模型：{e}", p.display()),
-                }
-            }
-            None => log!("找不到語言模型檔，停用語言模型"),
-        }
+        return None;
     }
     #[cfg(not(feature = "llama"))]
     if args.model.is_some() || args.llm_threads.is_some() || args.gpu_layers.is_some() {
         log!("此版本未啟用 llama 功能，忽略 --model / --llm-threads / --gpu-layers");
     }
-    Box::new(NullModel)
+    let fixed = args
+        .model
+        .clone()
+        .or_else(|| std::env::var_os("IME_LLAMA_MODEL").map(PathBuf::from));
+    Some(Arc::new(model::ModelCtl::new(
+        fixed,
+        paths::config_dir().join(model::CHOICE_FILE),
+        model::LoadOptions {
+            threads: args.llm_threads,
+            gpu_layers: args.gpu_layers,
+        },
+        Box::new(model::load_llama),
+    )))
 }
 
-struct Reloader(Args);
-
-impl ModelSource for Reloader {
-    fn load(&mut self) -> Option<Box<dyn LanguageModel>> {
-        log!("重新載入語言模型");
-        let model = load_model(&self.0);
-        (model.name() != NullModel.name()).then_some(model)
+fn model_admin(shared: &Shared, req: AdminReq) -> AdminReply {
+    let Some(ctl) = &shared.model else {
+        return match req {
+            AdminReq::ModelStatus => AdminReply::Model(model::disabled_info()),
+            _ => AdminReply::Error("已用 --no-llm 停用語言模型".to_string()),
+        };
+    };
+    match req {
+        AdminReq::SetModel { path } => match ctl.request(&path) {
+            Ok(()) => {
+                shared.predictor.reload();
+                AdminReply::Done
+            }
+            Err(e) => AdminReply::Error(e),
+        },
+        _ => AdminReply::Model(ctl.info()),
     }
+}
 
-    fn unloaded(&mut self) {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: malloc_trim 只把 glibc 空閒的 heap 還給系統，不影響仍在使用的記憶體。
-        unsafe {
-            libc::malloc_trim(0);
+fn sync_llm(shared: &Shared) {
+    if let Some(ctl) = &shared.model
+        && ctl.available()
+    {
+        let mut engine = lock(&shared.engine);
+        if !engine.llm_enabled() {
+            engine.set_llm(true);
         }
-        log!("閒置中，已卸載語言模型");
     }
 }
 
@@ -332,6 +318,7 @@ struct Shared {
     history: Option<Sender<HistoryMsg>>,
     notices: Mutex<Vec<String>>,
     config: Option<ConfigWatch>,
+    model: Option<Arc<model::ModelCtl>>,
 }
 
 struct ConfigWatch {
@@ -506,6 +493,10 @@ fn admin(base: &MemLexicon, rec: &mut Recorder, req: AdminReq) -> (AdminReply, b
         },
         AdminReq::ForgetLearned => done(rec.forget_learned()),
         AdminReq::ClearHistory => done(rec.wipe()),
+        AdminReq::ModelStatus | AdminReq::SetModel { .. } => (
+            AdminReply::Error("輸入紀錄不處理模型指令".to_string()),
+            false,
+        ),
     }
 }
 
@@ -608,7 +599,12 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
             let (id, mut msg) = match read_frame(&mut reader)? {
                 Frame::Request { id, msg } => (id, msg),
                 Frame::Admin { id, req } => {
-                    let reply = ask_history(shared, req);
+                    let reply = match req {
+                        AdminReq::ModelStatus | AdminReq::SetModel { .. } => {
+                            model_admin(shared, req)
+                        }
+                        req => ask_history(shared, req),
+                    };
                     write_frame(&mut *lock(&writer), &Frame::AdminReply { id, reply })?;
                     continue;
                 }
@@ -621,6 +617,7 @@ fn serve(shared: &Shared, stream: transport::Stream) -> io::Result<()> {
             *msg.ctx_mut() = ctx;
             if matches!(msg, ShellMsg::FocusIn { .. }) {
                 reload_settings(shared);
+                sync_llm(shared);
             }
             match msg {
                 ShellMsg::Destroy { .. } => {
@@ -818,7 +815,11 @@ fn run(args: Args) -> io::Result<()> {
     }
     notices.extend(take_first_run_tip(&paths::data_dir()));
 
-    let model = load_model(&args);
+    let ctl = model_ctl(&args);
+    let model: Box<dyn LanguageModel> = ctl
+        .as_ref()
+        .and_then(|c| c.load())
+        .unwrap_or_else(|| Box::new(NullModel));
     let cfg = EngineConfig {
         enable_llm: model.name() != NullModel.name(),
         costs: Costs {
@@ -829,14 +830,16 @@ fn run(args: Args) -> io::Result<()> {
     };
     log!("詞庫 {} 筆，語言模型：{}", base.len(), model.name());
 
-    let uses_llm = cfg.enable_llm;
     let engine = Engine::new(Box::new(Dachen), Arc::new(base.clone()), english, cfg);
     let idle = Duration::from_secs(args.llm_idle.unwrap_or(LLM_IDLE_SECS));
     let predictor = Predictor::new(model, PredictorConfig::default());
-    let worker = if uses_llm && !idle.is_zero() {
-        PredictorWorker::spawn_unloading(predictor, idle, Box::new(Reloader(args.clone())))
-    } else {
-        PredictorWorker::spawn(predictor)
+    let worker = match &ctl {
+        Some(c) => PredictorWorker::spawn_reloadable(
+            predictor,
+            (!idle.is_zero()).then_some(idle),
+            Box::new(model::Reloader(Arc::clone(c))),
+        ),
+        None => PredictorWorker::spawn(predictor),
     };
     let (history_tx, history_rx) = if args.no_history {
         log!("已停用輸入紀錄");
@@ -853,6 +856,7 @@ fn run(args: Args) -> io::Result<()> {
         history: history_tx,
         notices: Mutex::new(notices),
         config: Some(watch),
+        model: ctl,
     });
 
     {

@@ -2,7 +2,8 @@
 
 use ime_platform::{paths, transport};
 use ime_protocol::{
-    Action, AdminReply, AdminReq, CtxId, Frame, FrameBuf, KeyEvent, NamedKey, ShellMsg, WordInfo,
+    Action, AdminReply, AdminReq, CtxId, Frame, FrameBuf, KeyEvent, ModelInfo, ModelState,
+    NamedKey, ShellMsg, WordInfo,
 };
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -24,6 +25,12 @@ pub const IME_ACT_CAND: u32 = 6;
 pub const IME_ACT_CANDS_END: u32 = 7;
 pub const IME_ACT_NOTICE: u32 = 8;
 
+pub const IME_MODEL_DISABLED: u32 = 0;
+pub const IME_MODEL_LOADING: u32 = 1;
+pub const IME_MODEL_READY: u32 = 2;
+pub const IME_MODEL_IDLE: u32 = 3;
+pub const IME_MODEL_FAILED: u32 = 4;
+
 #[repr(C)]
 pub struct ImeAction {
     pub kind: u32,
@@ -41,6 +48,17 @@ pub type ImeWordFn = extern "C" fn(
     count: u32,
     manual: c_int,
 );
+
+pub type ImeModelFn = extern "C" fn(
+    user: *mut c_void,
+    path: *const c_char,
+    state: u32,
+    device: *const c_char,
+    error: *const c_char,
+    locked: c_int,
+);
+
+const UNEXPECTED_REPLY: &str = "輸入法服務回應了非預期的內容";
 
 #[derive(Debug, Clone)]
 struct Focus {
@@ -455,7 +473,7 @@ fn admin_done(c: *mut ImeClient, req: AdminReq) -> c_int {
     let result = match c.admin(req) {
         Ok(AdminReply::Done) => return 1,
         Ok(AdminReply::Error(msg)) | Err(msg) => msg,
-        Ok(AdminReply::Words { .. }) => "輸入法服務回應了非預期的內容".to_string(),
+        Ok(_) => UNEXPECTED_REPLY.to_string(),
     };
     c.last_error = CString::new(result.replace('\0', "")).unwrap_or_default();
     0
@@ -499,7 +517,7 @@ pub unsafe extern "C" fn ime_admin_list(
                 return 1;
             }
             Ok(AdminReply::Error(msg)) | Err(msg) => msg,
-            Ok(AdminReply::Done) => "輸入法服務回應了非預期的內容".to_string(),
+            Ok(_) => UNEXPECTED_REPLY.to_string(),
         };
         c.last_error = CString::new(msg.replace('\0', "")).unwrap_or_default();
         0
@@ -535,6 +553,59 @@ pub unsafe extern "C" fn ime_admin_forget_learned(c: *mut ImeClient) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ime_admin_clear_history(c: *mut ImeClient) -> c_int {
     guard(0, || admin_done(c, AdminReq::ClearHistory))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_model_status(
+    c: *mut ImeClient,
+    f: ImeModelFn,
+    user: *mut c_void,
+) -> c_int {
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else {
+            return 0;
+        };
+        let msg = match c.admin(AdminReq::ModelStatus) {
+            Ok(AdminReply::Model(ModelInfo {
+                path,
+                state,
+                device,
+                error,
+                locked,
+            })) => {
+                let state = match state {
+                    ModelState::Disabled => IME_MODEL_DISABLED,
+                    ModelState::Loading => IME_MODEL_LOADING,
+                    ModelState::Ready => IME_MODEL_READY,
+                    ModelState::Idle => IME_MODEL_IDLE,
+                    ModelState::Failed => IME_MODEL_FAILED,
+                };
+                let cstr = |s: String| CString::new(s.replace('\0', "")).unwrap_or_default();
+                let (path, device, error) = (cstr(path), cstr(device), cstr(error));
+                f(
+                    user,
+                    path.as_ptr(),
+                    state,
+                    device.as_ptr(),
+                    error.as_ptr(),
+                    c_int::from(locked),
+                );
+                return 1;
+            }
+            Ok(AdminReply::Error(msg)) | Err(msg) => msg,
+            Ok(_) => UNEXPECTED_REPLY.to_string(),
+        };
+        c.last_error = CString::new(msg.replace('\0', "")).unwrap_or_default();
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ime_admin_set_model(c: *mut ImeClient, path: *const c_char) -> c_int {
+    guard(0, || {
+        let path = unsafe { text(path) };
+        admin_done(c, AdminReq::SetModel { path })
+    })
 }
 
 #[unsafe(no_mangle)]

@@ -162,6 +162,16 @@ fn admin_frames_roundtrip() {
             id: 5,
             req: AdminReq::ClearHistory,
         },
+        Frame::Admin {
+            id: 6,
+            req: AdminReq::ModelStatus,
+        },
+        Frame::Admin {
+            id: 7,
+            req: AdminReq::SetModel {
+                path: "/tmp/模型.gguf".into(),
+            },
+        },
         Frame::AdminReply {
             id: 1,
             reply: AdminReply::Words {
@@ -181,6 +191,16 @@ fn admin_frames_roundtrip() {
         Frame::AdminReply {
             id: 3,
             reply: AdminReply::Error("注音無效".into()),
+        },
+        Frame::AdminReply {
+            id: 4,
+            reply: AdminReply::Model(ModelInfo {
+                path: "/usr/share/senti-ime/models/model.gguf".into(),
+                state: ModelState::Failed,
+                device: "CPU".into(),
+                error: "檔案損壞".into(),
+                locked: true,
+            }),
         },
     ];
     for f in frames {
@@ -332,4 +352,28 @@ fn shell_msg_ctx_can_be_read_and_rewritten() {
     assert_eq!(m.ctx(), 3);
     *m.ctx_mut() = 9;
     assert_eq!(m.ctx(), 9);
+}
+
+#[test]
+fn model_reply_rejects_unknown_state() {
+    let mut bytes = Frame::AdminReply {
+        id: 1,
+        reply: AdminReply::Model(ModelInfo {
+            path: String::new(),
+            state: ModelState::Ready,
+            device: String::new(),
+            error: String::new(),
+            locked: false,
+        }),
+    }
+    .encode()
+    .unwrap();
+    bytes[4 + 1 + 4 + 1 + 4] = 9;
+    assert_eq!(
+        Frame::decode(&bytes[4..]),
+        Err(ProtoError::UnknownTag {
+            field: "模型狀態",
+            tag: 9
+        })
+    );
 }
