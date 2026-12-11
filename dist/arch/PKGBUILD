@@ -1,6 +1,6 @@
 pkgname=senti-ime
 pkgver=0.1.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Chinese-English zhuyin input method for fcitx5 with an on-device language model'
 arch=('x86_64')
 url='https://github.com/baihufox3210/senti-ime'
@@ -29,9 +29,16 @@ sha256sums=('c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428'
 
 _root=$(realpath "$startdir/../..")
 
-build() {
+_env() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/target"
+  export RUSTFLAGS="$RUSTFLAGS -C target-cpu=native"
+  export CFLAGS="${CFLAGS//-march=x86-64/-march=native}"
+  export CXXFLAGS="${CXXFLAGS//-march=x86-64/-march=native}"
+}
+
+build() {
+  _env
   cargo build --release --locked -p ime-daemon --features llama
   cmake -B "$srcdir/build-fcitx5" -S shells/fcitx5 \
     -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
@@ -46,8 +53,7 @@ build() {
 }
 
 check() {
-  cd "$_root"
-  export CARGO_TARGET_DIR="$srcdir/target"
+  _env
   cargo test --release --locked --workspace
 }
 
