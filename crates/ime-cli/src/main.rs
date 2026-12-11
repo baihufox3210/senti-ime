@@ -59,6 +59,7 @@ const USAGE: &str = "\
   IME_LLAMA_LOG    設定後顯示 llama.cpp 的日誌（預設靜音）
   IME_SWITCH_MARGIN   覆寫語言模型切換門檻
   IME_COST_WEIGHT     覆寫切換門檻中解碼成本差的權重
+  IME_TIE_MARGIN      覆寫解碼成本幾乎相同時的切換門檻
   IME_GHOST_MIN_PROB  覆寫幽靈文字的機率門檻";
 
 const GHOST_USAGE: &str = "用法：ime-cli ghost-replay [--no-phrases] [--no-model] [--complete 信心門檻 [--complete-first]] [--first N] [--out 檔案]";
@@ -322,6 +323,13 @@ fn load_predictor() -> CliResult<ime_predictor::Predictor> {
     {
         cfg.switch_margin = m;
         cfg.min_switch_margin = m;
+        cfg.tie_margin = cfg.tie_margin.min(m);
+    }
+    if let Some(m) = std::env::var("IME_TIE_MARGIN")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        cfg.tie_margin = m;
     }
     if let Some(w) = std::env::var("IME_COST_WEIGHT")
         .ok()

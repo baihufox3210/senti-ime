@@ -51,6 +51,8 @@ pub struct PredictorConfig {
     pub switch_margin: f32,
     pub min_switch_margin: f32,
     pub cost_weight: f32,
+    pub tie_cost: f32,
+    pub tie_margin: f32,
     pub ghost_max_chars: usize,
     pub ghost_min_prob: f32,
     pub completion_weight: f32,
@@ -65,6 +67,8 @@ impl Default for PredictorConfig {
             switch_margin: 4.0,
             min_switch_margin: 4.0,
             cost_weight: 0.5,
+            tie_cost: 0.2,
+            tie_margin: 3.0,
             ghost_max_chars: 8,
             ghost_min_prob: 0.5,
             completion_weight: 0.45,
@@ -186,6 +190,7 @@ impl Predictor {
 
     fn margin(&self, job: &LlmJob, i: usize) -> f32 {
         match (job.cost(0), job.cost(i)) {
+            (Some(c0), Some(ci)) if (ci - c0).abs() <= self.cfg.tie_cost => self.cfg.tie_margin,
             (Some(c0), Some(ci)) => {
                 self.cfg.min_switch_margin + self.cfg.cost_weight * (ci - c0).max(0.0)
             }

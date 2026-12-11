@@ -166,6 +166,20 @@ fn decoder_cost_gap_raises_the_margin() {
 }
 
 #[test]
+fn a_decoder_tie_lowers_the_margin() {
+    let scores = Some(vec![-20.0, -16.5]);
+    let mut j = job(&["資料級", "資料集"]);
+    for (costs, want) in [
+        (vec![Some(0.0), Some(0.01)], Some(1)),
+        (vec![Some(0.0), Some(0.5)], None),
+    ] {
+        j.costs = costs;
+        let (mut p, _) = scripted(scores.clone(), None);
+        assert_eq!(p.run(&j).best, want, "{:?}", j.costs);
+    }
+}
+
+#[test]
 fn keeps_current_when_it_scores_best() {
     let (mut p, _) = scripted(Some(vec![9.0, 1.0, 2.0]), None);
     assert_eq!(p.run(&job(&["a", "b", "c"])).best, None);
