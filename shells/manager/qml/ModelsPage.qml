@@ -98,110 +98,111 @@ Item {
         }
     }
 
-    Flickable {
-        anchors.fill: parent
-        contentHeight: column.implicitHeight + Theme.pad * 2
-        boundsBehavior: Flickable.StopAtBounds
-        clip: true
-        ScrollBar.vertical: ScrollBar {}
+    component CatalogRow: ColumnLayout {
+        id: remoteRow
+        required property var modelData
+        readonly property bool active: models.downloading === modelData.file
+        Layout.fillWidth: true
+        spacing: 0
 
-        ColumnLayout {
-            id: column
-            x: Theme.pad
-            y: Theme.pad
-            width: parent.width - Theme.pad * 2
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 56
             spacing: 12
-
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: current.implicitHeight + Theme.pad * 2
-                radius: Theme.radius + 2
-                color: "transparent"
-                border.color: Theme.border
-
-                ColumnLayout {
-                    id: current
-                    anchors.fill: parent
-                    anchors.margins: Theme.pad
-                    spacing: 6
-
-                    Text {
-                        text: "目前使用"
-                        color: Theme.textDim
-                        font.pixelSize: 12
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 10
-                        Ring { on: models.state === 2 || models.state === 3 }
-                        Text {
-                            Layout.fillWidth: true
-                            text: models.activeName.length > 0 ? models.activeName : "沒有語言模型"
-                            color: Theme.text
-                            font.pixelSize: 16
-                            elide: Text.ElideRight
-                        }
-                        Text {
-                            text: root.stateText()
-                            color: models.state === 4 && models.connected ? Theme.danger : Theme.textDim
-                            font.pixelSize: 12
-                        }
-                    }
-                    Text {
-                        Layout.fillWidth: true
-                        visible: models.activePath.length > 0
-                        text: models.activePath
-                        color: Theme.textDim
-                        font.pixelSize: 12
-                        elide: Text.ElideMiddle
-                    }
-                    Track {
-                        Layout.fillWidth: true
-                        Layout.topMargin: 4
-                        visible: root.busy
-                        running: true
-                    }
-                    Text {
-                        Layout.fillWidth: true
-                        visible: models.error.length > 0
-                        text: models.error
-                        color: Theme.danger
-                        font.pixelSize: 12
-                        wrapMode: Text.Wrap
-                    }
-                    Text {
-                        Layout.fillWidth: true
-                        visible: models.locked && models.state !== 0
-                        text: "模型由 --model 或 IME_LLAMA_MODEL 指定，無法在這裡切換。"
-                        color: Theme.textDim
-                        font.pixelSize: 12
-                        wrapMode: Text.Wrap
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 8
-                spacing: 8
-                SectionTitle { text: "本機模型" }
-                Text {
-                    text: models.local.length > 0 ? models.local.length + " 個" : ""
-                    color: Theme.textDim
-                }
-                Item { Layout.fillWidth: true }
-                Btn {
-                    text: "開啟資料夾"
-                    onClicked: models.openFolder()
-                }
-                Btn {
-                    text: "重新整理"
-                    onClicked: models.refresh()
-                }
-            }
 
             ColumnLayout {
                 Layout.fillWidth: true
+                spacing: 0
+                Text {
+                    Layout.fillWidth: true
+                    text: remoteRow.modelData.title
+                    color: Theme.text
+                    font.pixelSize: 15
+                    elide: Text.ElideRight
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: root.megabytes(remoteRow.modelData.size) + " · " + remoteRow.modelData.detail
+                    color: Theme.textDim
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                }
+            }
+            Track {
+                visible: remoteRow.active
+                Layout.preferredWidth: 80
+                value: models.progress
+            }
+            Text {
+                visible: remoteRow.active
+                text: Math.floor(models.progress * 100) + "%"
+                color: Theme.textDim
+                font.pixelSize: 12
+                font.features: { "tnum": 1 }
+            }
+            Btn {
+                visible: remoteRow.active
+                text: "取消"
+                onClicked: models.cancelDownload()
+            }
+            Text {
+                visible: !remoteRow.active && remoteRow.modelData.installed
+                text: "已在本機"
+                color: Theme.textDim
+                font.pixelSize: 12
+            }
+            Btn {
+                visible: !remoteRow.active && !remoteRow.modelData.installed
+                text: "下載"
+                enabled: models.downloading.length === 0
+                onClicked: models.download(remoteRow.modelData.file)
+            }
+        }
+        Divider {}
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.margins: Theme.pad
+            Layout.bottomMargin: 12
+            spacing: 8
+            SectionTitle { text: "本機模型" }
+            Text {
+                text: models.local.length > 0 ? models.local.length + " 個" : ""
+                color: Theme.textDim
+            }
+            Item { Layout.fillWidth: true }
+            Btn {
+                text: models.downloading.length > 0
+                      ? "下載中 " + Math.floor(models.progress * 100) + "%" : "下載模型"
+                onClicked: downloadDialog.open()
+            }
+            Btn {
+                text: "開啟資料夾"
+                onClicked: models.openFolder()
+            }
+            Btn {
+                text: "重新整理"
+                onClicked: models.refresh()
+            }
+        }
+
+        Flickable {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            contentHeight: list.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            ScrollBar.vertical: ScrollBar {}
+
+            ColumnLayout {
+                id: list
+                x: Theme.pad
+                width: parent.width - Theme.pad * 2
                 spacing: 0
 
                 Divider {}
@@ -286,99 +287,106 @@ Item {
                     Layout.bottomMargin: 14
                     visible: models.local.length === 0
                     horizontalAlignment: Text.AlignHCenter
-                    text: "找不到任何 .gguf 模型，可以從下方下載"
+                    text: "找不到任何 .gguf 模型，可以按「下載模型」取得"
                     color: Theme.textDim
                 }
                 Divider { visible: models.local.length === 0 }
             }
+        }
 
-            SectionTitle {
-                Layout.topMargin: 8
-                text: "下載模型"
-            }
+        Divider {}
 
-            ColumnLayout {
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.pad
+            Layout.rightMargin: Theme.pad
+            Layout.topMargin: 10
+            Layout.bottomMargin: 10
+            spacing: 4
+
+            RowLayout {
                 Layout.fillWidth: true
-                spacing: 0
-
-                Divider {}
-
-                Repeater {
-                    model: models.catalog
-                    delegate: ColumnLayout {
-                        id: remoteRow
-                        required property var modelData
-                        readonly property bool active: models.downloading === modelData.file
-                        Layout.fillWidth: true
-                        spacing: 0
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 56
-                            Layout.leftMargin: 4
-                            Layout.rightMargin: 4
-                            spacing: 12
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 0
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: remoteRow.modelData.title
-                                    color: Theme.text
-                                    font.pixelSize: 15
-                                    elide: Text.ElideRight
-                                }
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: root.megabytes(remoteRow.modelData.size) + " · " + remoteRow.modelData.detail
-                                    color: Theme.textDim
-                                    font.pixelSize: 12
-                                    elide: Text.ElideRight
-                                }
-                            }
-                            Track {
-                                visible: remoteRow.active
-                                Layout.preferredWidth: 120
-                                value: models.progress
-                            }
-                            Text {
-                                visible: remoteRow.active
-                                text: Math.floor(models.progress * 100) + "%"
-                                color: Theme.textDim
-                                font.pixelSize: 12
-                                font.features: { "tnum": 1 }
-                            }
-                            Btn {
-                                visible: remoteRow.active
-                                text: "取消"
-                                onClicked: models.cancelDownload()
-                            }
-                            Text {
-                                visible: !remoteRow.active && remoteRow.modelData.installed
-                                text: "已在本機"
-                                color: Theme.textDim
-                                font.pixelSize: 12
-                            }
-                            Btn {
-                                visible: !remoteRow.active && !remoteRow.modelData.installed
-                                text: "下載"
-                                enabled: models.downloading.length === 0
-                                onClicked: models.download(remoteRow.modelData.file)
-                            }
-                        }
-                        Divider {}
-                    }
+                spacing: 8
+                Text {
+                    text: "目前使用"
+                    color: Theme.textDim
+                    font.pixelSize: 12
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: models.activeName.length > 0 ? models.activeName : "沒有語言模型"
+                    color: Theme.text
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                }
+                Text {
+                    text: root.stateText()
+                    color: models.state === 4 && models.connected ? Theme.danger : Theme.textDim
+                    font.pixelSize: 12
                 }
             }
-
+            Track {
+                Layout.fillWidth: true
+                visible: root.busy
+                running: true
+            }
             Text {
                 Layout.fillWidth: true
-                text: "模型從 Hugging Face 下載到個人資料夾，並驗證 SHA-256；授權為 CC-BY-NC-SA-4.0，僅限非商業使用。"
-                      + "也可以把其他 .gguf 檔放進資料夾，按「重新整理」後就會出現。選了模型會立刻切換，不用重新啟動。"
+                visible: models.error.length > 0
+                text: models.error
+                color: Theme.danger
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: models.locked && models.state !== 0
+                text: "模型由 --model 或 IME_LLAMA_MODEL 指定，無法在這裡切換。"
                 color: Theme.textDim
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
+            }
+        }
+    }
+
+    Dialog {
+        id: downloadDialog
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(480, Overlay.overlay ? Overlay.overlay.width - 32 : 480)
+        padding: Theme.pad
+
+        Overlay.modal: Rectangle { color: Theme.scrim }
+
+        background: Rectangle {
+            radius: Theme.radius + 4
+            color: Theme.surface
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+
+            Text {
+                text: "下載模型"
+                color: Theme.text
+                font.pixelSize: 16
+                font.bold: true
+                Layout.fillWidth: true
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+                Divider {}
+                Repeater {
+                    model: models.catalog
+                    delegate: CatalogRow {}
+                }
+            }
+            Btn {
+                Layout.alignment: Qt.AlignRight
+                text: "關閉"
+                onClicked: downloadDialog.close()
             }
         }
     }
