@@ -234,8 +234,8 @@ IME_LLAMA_MODEL=/usr/share/senti-ime/models/model.gguf \
 Pushing a tag `v<version>` that matches `pkgver` in `dist/arch/PKGBUILD` makes the `release` workflow build the package in an Arch Linux container and publish it with its checksum as a GitHub release:
 
 ```sh
-git tag v0.2.1
-git push origin v0.2.1
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 Running the workflow by hand from the Actions page builds the package without publishing it and keeps it as a workflow artifact. The corpus word-pair table is not in the repository; the PKGBUILD downloads it from the release `data-bigram-<hash>`.
