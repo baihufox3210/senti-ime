@@ -473,6 +473,35 @@ fn lexicon_refreshes_after_enough_recorded_events() {
 }
 
 #[test]
+fn a_chosen_candidate_applies_once_the_sentence_is_committed() {
+    let (shared, _worker) = shared();
+    let dir = TempDir::new();
+    let path = dir.0.join("h.log");
+    let (tx, rx) = mpsc::channel();
+    let h = spawn_history(&shared, move || recorder_at(path), rx);
+    wait_for(&shared, "e03", "感");
+    tx.send(HistoryMsg::Effect(Effect::CandidateChosen {
+        ctx: 1,
+        program: "kate".into(),
+        zhuyin: "ㄍㄢˇ".into(),
+        chosen: "敢".into(),
+        record: true,
+    }))
+    .unwrap();
+    tx.send(HistoryMsg::Effect(Effect::Committed {
+        ctx: 1,
+        program: "kate".into(),
+        text: "敢".into(),
+        words: vec!["敢".into()],
+        record: true,
+    }))
+    .unwrap();
+    wait_for(&shared, "e03", "敢");
+    drop(tx);
+    h.join().unwrap();
+}
+
+#[test]
 fn unrecorded_effects_never_reach_the_boost() {
     let (shared, _worker) = shared();
     let dir = TempDir::new();

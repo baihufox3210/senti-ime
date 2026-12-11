@@ -728,6 +728,7 @@ fn history_worker(
     };
     refresh(shared, &base, &mut rec);
     let mut since_refresh = 0;
+    let mut corrected = false;
     let mut last_prune = Instant::now();
     loop {
         match rx.recv_timeout(PRUNE_CHECK) {
@@ -748,9 +749,21 @@ fn history_worker(
                     continue;
                 };
                 let learned = matches!(ev, HistoryEvent::WordLearned { .. });
+                let correction = matches!(
+                    ev,
+                    HistoryEvent::CandidateChosen { .. }
+                        | HistoryEvent::AutoCorrectionReverted { .. }
+                );
+                let committed = matches!(ev, HistoryEvent::Committed { .. });
                 match rec.record(&ev, record) {
-                    Ok(true) if learned => since_refresh = REFRESH_EVERY,
-                    Ok(true) => since_refresh += 1,
+                    Ok(true) if learned || (committed && corrected) => {
+                        corrected = false;
+                        since_refresh = REFRESH_EVERY;
+                    }
+                    Ok(true) => {
+                        corrected |= correction;
+                        since_refresh += 1;
+                    }
                     Ok(false) => {}
                     Err(e) => log!("寫入輸入紀錄失敗：{e}"),
                 }
