@@ -19,12 +19,12 @@ ApplicationWindow {
     onThemeModeChanged: backend.applyColorScheme(themeMode)
     Component.onCompleted: {
         backend.applyColorScheme(themeMode)
-        pages.currentIndex = launch.opened ? 0 : 1
+        pages.currentIndex = launch.opened ? 0 : 2
         launch.opened = true
         Qt.callLater(pages.activate)
     }
 
-    readonly property var titles: ["個人詞彙", "輸入測試"]
+    readonly property var titles: ["個人詞彙", "語言模型", "輸入測試"]
 
     Settings {
         id: launch
@@ -160,6 +160,7 @@ ApplicationWindow {
         onCurrentIndexChanged: Qt.callLater(activate)
 
         WordsPage { onNotify: message => window.toast(message) }
+        ModelsPage { onNotify: message => window.toast(message) }
         TestPage {}
     }
 

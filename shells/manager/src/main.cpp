@@ -5,6 +5,7 @@
 #include <QQuickStyle>
 
 #include "backend.h"
+#include "models.h"
 
 int main(int argc, char *argv[]) {
     if (!qEnvironmentVariableIsSet("QT_WAYLAND_DECORATION")) {
@@ -19,8 +20,10 @@ int main(int argc, char *argv[]) {
 
     const QByteArray endpoint = qgetenv("SENTI_IME_ENDPOINT");
     Backend backend(endpoint.isEmpty() ? nullptr : endpoint.constData());
+    Models models(endpoint.isEmpty() ? nullptr : endpoint.constData());
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("models", &models);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      [] { QCoreApplication::exit(1); }, Qt::QueuedConnection);
     engine.loadFromModule("SentiManager", "Main");

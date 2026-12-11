@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 include(GNUInstallDirs)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2)
 find_program(CARGO cargo REQUIRED)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -29,7 +29,7 @@ add_custom_target(ime_client_ffi_manager ALL
   USES_TERMINAL
   COMMENT "Building ime-client-ffi")
 
-qt_add_executable(senti-ime-manager src/main.cpp src/backend.cpp src/backend.h src/session.cpp src/session.h)
+qt_add_executable(senti-ime-manager src/main.cpp src/backend.cpp src/backend.h src/session.cpp src/session.h src/models.cpp src/models.h)
 add_dependencies(senti-ime-manager ime_client_ffi_manager)
 target_include_directories(senti-ime-manager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REPO_ROOT}/shells/fcitx5/src")
 target_compile_options(senti-ime-manager PRIVATE -Wall -Wextra)
@@ -49,10 +49,11 @@ qt_add_qml_module(senti-ime-manager
     qml/ImeInput.qml
     qml/ConfirmDialog.qml
     qml/WordsPage.qml
+    qml/ModelsPage.qml
     qml/TestPage.qml)
 
 target_link_libraries(senti-ime-manager PRIVATE
-  Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
   "${FFI_LIB}" pthread dl m)
 
 install(TARGETS senti-ime-manager RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

@@ -9,7 +9,7 @@
 [![Arch Linux](https://img.shields.io/badge/Arch_Linux-PKGBUILD-1793D1?logo=archlinux&logoColor=white)](#arch-linux-recommended)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the Dachen keyboard layout. There is no mode switch: type Chinese and English together, with a small on-device language model helping to pick characters. **All data stays on your computer and nothing is sent over the network.**
+A mixed Chinese–English Zhuyin (Bopomofo) input method for fcitx5, using the Dachen keyboard layout. There is no mode switch: type Chinese and English together, with a small on-device language model helping to pick characters. **All data stays on your computer and nothing is sent over the network** (the only network access is a model download you start yourself in the manager).
 
 ## Features
 
@@ -112,11 +112,12 @@ When the composition is empty the punctuation is committed immediately; otherwis
 
 - **Personal words**: lists automatically learned and manually added words. "Forget" removes every trace of a word from the history (learned word, chosen characters, word pairings) immediately. "Clear all learned words" keeps selection frequencies and word pairings. "Clear all input history" wipes everything.
 - **Add a word**: enter the word and its Zhuyin separated by spaces. If the Zhuyin is left empty, the most common reading of each character is filled in from the lexicon. Manually added words are exempt from the 180-day retention period and can only be removed by hand.
+- **Language model**: shows the model in use and its state, lists the `.gguf` files in `~/.local/share/senti-ime/models/` and `/usr/share/senti-ime/models/`, and switches to the one you pick right away, without restarting the daemon. If the new model fails to load, the current one keeps running. The choice is remembered in `~/.config/senti-ime/model`; switching back to the bundled model removes that file. The official senti-ime-v2 builds (Q4_K_M, Q8_0, BF16) can be downloaded from Hugging Face into the personal folder; each download is pinned to a fixed revision and verified by SHA-256. Models you downloaded or added yourself can be deleted, except the one in use. `--model` and `IME_LLAMA_MODEL` take precedence and lock the choice.
 - **Input test**: the input box at the bottom of the window is an ordinary text field for checking that the selected input method works. Sent messages appear above and can be deleted one by one or all at once; they disappear when the window closes. Input is recorded as usual by default. Checking "Don't record while testing" marks the box as a sensitive field, so input is neither written to the history nor sent to the language model.
 
 A forgotten word can be learned again if you later compose it the same way.
 
-The window needs the daemon to be running without `--no-history`.
+The personal words page needs the daemon to be running without `--no-history`; the language model page needs it running without `--no-llm`.
 
 ## Configuration
 
@@ -173,7 +174,7 @@ The daemon looks for these files in `~/.local/share/senti-ime/` and then `/usr/s
 | `lexicon.tsv` | Chinese lexicon: `word<TAB>zhuyin<TAB>frequency` | Built-in sample (a few dozen words) |
 | `english.txt` | English word list: one word per line, optional `<TAB>frequency` | Built-in sample (a few dozen words) |
 | `bigram.tsv` | Corpus word-pair bonuses: `previous<TAB>next<TAB>bonus` | Not used |
-| `models/model.gguf` | Language model | Language model disabled |
+| `models/model.gguf` | Language model (unless another one is chosen in the manager) | Language model disabled |
 
 See `data/zh/lexicon.sample.tsv` and `data/en/words.sample.txt` for the formats.
 
