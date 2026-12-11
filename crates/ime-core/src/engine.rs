@@ -98,7 +98,7 @@ const LEARN_MIN_CHARS: usize = 2;
 const LEARN_MAX_CHARS: usize = 6;
 const EN_LLM_VARIANTS: usize = 6;
 const REFINE_ROUNDS: u8 = 3;
-const LLM_TOKEN_BUDGET: usize = 64;
+const LLM_TOKEN_BUDGET: usize = 20;
 /// How much costlier keeping an absorbed model edit may be than the free reading before it is
 /// dropped, and how many decoder paths are searched for a reading that keeps it.
 const ABSORB_MARGIN: f32 = 4.0;
