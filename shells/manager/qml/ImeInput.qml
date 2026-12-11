@@ -1,5 +1,6 @@
 import QtQuick
 import SentiManager
+import QtQuick.Controls.Basic
 
 FocusScope {
     id: root
@@ -214,30 +215,56 @@ FocusScope {
         }
     }
 
-    Elevated {
-        id: popup
-        visible: ime.candidates.length > 0 && root.activeFocus
-        z: 20
-        x: Math.max(0, Math.min(viewport.x + content.x + root.caretX - 8, root.width - width))
-        y: -height - 8
-        width: Math.max(132, list.implicitWidth + 12)
-        height: list.implicitHeight + 12
-        radius: Theme.radius + 2
-        depth: 1.2
+    function popupY(count, h) {
+        if (count === 0) return 0
+        const top = root.mapToItem(null, 0, 0).y
+        return top >= h + 16 ? -h - 8 : root.height + 8
+    }
 
-        Column {
+    Popup {
+        id: popup
+        visible: ime.candidates.length > 0 && root.activeFocus && root.visible
+        closePolicy: Popup.NoAutoClose
+        focus: false
+        margins: 8
+        padding: 6
+        x: Math.max(0, Math.min(viewport.x + content.x + root.caretX - 8, root.width - width))
+        y: root.popupY(ime.candidates.length, height)
+        enter: null
+        exit: null
+
+        background: Elevated {
+            radius: Theme.radius
+            depth: 1.2
+        }
+
+        contentItem: Column {
             id: list
-            anchors.centerIn: parent
             spacing: 2
 
+            readonly property int pageSize: 9
+            readonly property int total: ime.candidates.length
+            readonly property int base: Math.floor(ime.candidateSelected / pageSize) * pageSize
+            readonly property var page: ime.candidates.slice(base, base + pageSize)
+            readonly property real rowWidth: {
+                let w = 120
+                for (let i = 0; i < rows.count; ++i) {
+                    const r = rows.itemAt(i)
+                    if (r) w = Math.max(w, r.contentWidth)
+                }
+                return w
+            }
+
             Repeater {
-                model: ime.candidates
+                id: rows
+                model: list.page
                 delegate: Rectangle {
                     id: cand
                     required property string modelData
                     required property int index
-                    readonly property bool selected: index === ime.candidateSelected
-                    width: Math.max(120, label.implicitWidth + 20)
+                    readonly property bool selected: list.base + index === ime.candidateSelected
+                    readonly property real contentWidth: label.implicitWidth + 20
+                    width: list.rowWidth
                     height: 30
                     radius: Theme.radius - 2
                     color: selected ? Theme.accent : (hover.hovered ? Theme.fill : "transparent")
@@ -267,6 +294,18 @@ FocusScope {
                         }
                     }
                 }
+            }
+
+            Text {
+                visible: list.total > list.pageSize
+                width: list.rowWidth
+                height: 22
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                text: (list.base / list.pageSize + 1) + " / " + Math.ceil(list.total / list.pageSize)
+                color: Theme.textFaint
+                font.pixelSize: 11
+                font.features: { "tnum": 1 }
             }
         }
     }

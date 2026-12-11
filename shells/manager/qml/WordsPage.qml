@@ -27,10 +27,9 @@ Item {
     }
 
     ColumnLayout {
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - Theme.gutter * 2, Theme.contentWidth)
+        anchors.fill: parent
+        anchors.leftMargin: Theme.gutter
+        anchors.rightMargin: Theme.gutter
         anchors.topMargin: Theme.gutter
         anchors.bottomMargin: 20
         spacing: 0
@@ -111,7 +110,7 @@ Item {
                 visible: backend.total > 0
                 implicitWidth: countText.implicitWidth + 14
                 implicitHeight: 20
-                radius: 10
+                radius: Theme.radius
                 color: Theme.fill
                 Text {
                     id: countText
@@ -176,7 +175,7 @@ Item {
                         Rectangle {
                             implicitWidth: 38
                             implicitHeight: 38
-                            radius: 10
+                            radius: Theme.radius
                             color: Theme.fill
                             Text {
                                 anchors.centerIn: parent
@@ -243,7 +242,7 @@ Item {
                     Layout.alignment: Qt.AlignHCenter
                     implicitWidth: 52
                     implicitHeight: 52
-                    radius: 26
+                    radius: Theme.radius
                     color: backend.connected ? Theme.accentSoft : Theme.dangerSoft
                     Icon {
                         anchors.centerIn: parent

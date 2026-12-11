@@ -29,7 +29,7 @@ Dialog {
     }
 
     background: Elevated {
-        radius: Theme.radiusDialog
+        radius: Theme.radius
         depth: 2.2
     }
 }

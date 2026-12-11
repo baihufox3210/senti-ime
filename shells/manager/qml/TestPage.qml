@@ -21,10 +21,7 @@ Item {
     }
 
     ColumnLayout {
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width, Theme.contentWidth + Theme.gutter * 2)
+        anchors.fill: parent
         spacing: 0
 
         PageHeader {
@@ -93,17 +90,8 @@ Item {
                     anchors.rightMargin: Theme.gutter
                     width: Math.min(bodyText.implicitWidth, msg.width * 0.66) + 28
                     height: bodyText.implicitHeight + 18
-                    radius: 18
+                    radius: Theme.radius
                     color: Theme.accent
-
-                    Rectangle {
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        width: 18
-                        height: 18
-                        radius: 5
-                        color: parent.color
-                    }
 
                     Text {
                         id: bodyText
@@ -140,7 +128,7 @@ Item {
                     Layout.alignment: Qt.AlignHCenter
                     implicitWidth: 52
                     implicitHeight: 52
-                    radius: 26
+                    radius: Theme.radius
                     color: Theme.accentSoft
                     Icon {
                         anchors.centerIn: parent
@@ -178,8 +166,8 @@ Item {
                 anchors.top: parent.top
                 anchors.leftMargin: Theme.gutter
                 anchors.rightMargin: Theme.gutter
-                height: 52
-                radius: 26
+                height: 48
+                radius: Theme.radius
                 color: Theme.surface
                 border.color: Theme.border
                 depth: 0.8
@@ -208,7 +196,7 @@ Item {
                     enabled: input.text.trim().length > 0
                     ToolTip.text: "送出"
                     background: Rectangle {
-                        radius: height / 2
+                        radius: Theme.radius
                         color: sendButton.base
                     }
                     onClicked: { root.send(); input.forceActiveFocus() }

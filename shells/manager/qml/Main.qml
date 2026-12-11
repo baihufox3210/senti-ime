@@ -214,7 +214,7 @@ ApplicationWindow {
         anchors.bottomMargin: (pages.currentIndex === 2 ? 96 : 28) - (shown ? 0 : 12)
         width: Math.min(toastRow.implicitWidth + 36, pages.width - 48)
         height: 40
-        radius: 20
+        radius: Theme.radius
         color: Theme.dark ? Theme.raised : Theme.brandInk
         border.width: Theme.dark ? 1 : 0
         depth: 1.4
@@ -233,7 +233,7 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 name: toastBox.error ? "alert" : "check"
                 size: 16
-                weight: 2
+                weight: 1.6
                 color: toastBox.error ? "#ff8a8a" : Theme.brandBlue
             }
             Text {

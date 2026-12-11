@@ -109,7 +109,7 @@ Item {
         property color tint: Theme.textDim
         implicitWidth: pillText.implicitWidth + 16
         implicitHeight: 22
-        radius: 11
+        radius: Theme.radius
         color: Theme.alpha(tint, Theme.dark ? 0.16 : 0.11)
         Text {
             id: pillText
@@ -122,11 +122,10 @@ Item {
 
     ColumnLayout {
         anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - Theme.gutter * 2, Theme.contentWidth)
-        anchors.topMargin: Theme.gutter
-        anchors.bottomMargin: Theme.gutter
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: footer.top
+        anchors.margins: Theme.gutter
         spacing: 0
 
         PageHeader {
@@ -148,113 +147,9 @@ Item {
             }
         }
 
-        Card {
-            Layout.fillWidth: true
-            Layout.topMargin: 22
-            implicitHeight: statusColumn.implicitHeight + 40
-
-            ColumnLayout {
-                id: statusColumn
-                anchors.fill: parent
-                anchors.margins: 20
-                spacing: 14
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 16
-
-                    Rectangle {
-                        implicitWidth: 48
-                        implicitHeight: 48
-                        radius: 12
-                        color: Theme.accentSoft
-                        Icon {
-                            anchors.centerIn: parent
-                            name: "model"
-                            size: 24
-                            color: Theme.accent
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 3
-                        Text {
-                            text: "目前使用"
-                            color: Theme.textDim
-                            font.pixelSize: Theme.sizeCaption
-                        }
-                        Text {
-                            Layout.fillWidth: true
-                            text: models.activeName.length > 0 ? models.activeName : "沒有語言模型"
-                            color: Theme.text
-                            font.pixelSize: 17
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                        }
-                        RowLayout {
-                            spacing: 7
-                            Rectangle {
-                                id: dot
-                                implicitWidth: 8
-                                implicitHeight: 8
-                                radius: 4
-                                color: root.stateColor()
-                                SequentialAnimation on opacity {
-                                    running: root.busy
-                                    loops: Animation.Infinite
-                                    onRunningChanged: if (!running) dot.opacity = 1
-                                    NumberAnimation { to: 0.3; duration: 600; easing.type: Easing.InOutSine }
-                                    NumberAnimation { to: 1; duration: 600; easing.type: Easing.InOutSine }
-                                }
-                            }
-                            Text {
-                                text: root.stateText()
-                                color: Theme.textDim
-                                font.pixelSize: 13
-                            }
-                        }
-                    }
-                    Pill {
-                        visible: models.connected && models.state === 2 && models.device.length > 0
-                        text: models.device
-                        tint: Theme.accent
-                    }
-                }
-                Track {
-                    Layout.fillWidth: true
-                    visible: root.busy
-                    running: true
-                }
-                Rectangle {
-                    Layout.fillWidth: true
-                    visible: models.error.length > 0
-                    implicitHeight: errorText.implicitHeight + 20
-                    radius: Theme.radius
-                    color: Theme.dangerSoft
-                    Text {
-                        id: errorText
-                        anchors.fill: parent
-                        anchors.margins: 10
-                        text: models.error
-                        color: Theme.danger
-                        font.pixelSize: Theme.sizeCaption
-                        wrapMode: Text.Wrap
-                    }
-                }
-                Text {
-                    Layout.fillWidth: true
-                    visible: models.locked && models.state !== 0
-                    text: "模型由 --model 或 IME_LLAMA_MODEL 指定，無法在這裡切換。"
-                    color: Theme.textDim
-                    font.pixelSize: Theme.sizeCaption
-                    wrapMode: Text.Wrap
-                }
-            }
-        }
-
         RowLayout {
             Layout.fillWidth: true
-            Layout.topMargin: 26
+            Layout.topMargin: 22
             Layout.bottomMargin: 10
             spacing: 8
 
@@ -402,6 +297,95 @@ Item {
         Item { Layout.fillHeight: true }
     }
 
+    Rectangle {
+        id: footer
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        implicitHeight: footerColumn.implicitHeight + 24
+        color: Theme.sidebar
+
+        Rectangle {
+            width: parent.width
+            height: 1
+            color: Theme.border
+        }
+
+        ColumnLayout {
+            id: footerColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Theme.gutter
+            anchors.rightMargin: Theme.gutter
+            spacing: 8
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Text {
+                    text: "目前使用"
+                    color: Theme.textDim
+                    font.pixelSize: Theme.sizeCaption
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: models.activeName.length > 0 ? models.activeName : "沒有語言模型"
+                    color: Theme.text
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    elide: Text.ElideRight
+                }
+                Rectangle {
+                    id: dot
+                    implicitWidth: 8
+                    implicitHeight: 8
+                    radius: 4
+                    color: root.stateColor()
+                    SequentialAnimation on opacity {
+                        running: root.busy
+                        loops: Animation.Infinite
+                        onRunningChanged: if (!running) dot.opacity = 1
+                        NumberAnimation { to: 0.3; duration: 600; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1; duration: 600; easing.type: Easing.InOutSine }
+                    }
+                }
+                Text {
+                    text: root.stateText()
+                    color: Theme.textDim
+                    font.pixelSize: Theme.sizeCaption
+                }
+                Pill {
+                    visible: models.connected && models.state === 2 && models.device.length > 0
+                    text: models.device
+                    tint: Theme.accent
+                }
+            }
+            Track {
+                Layout.fillWidth: true
+                visible: root.busy
+                running: true
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: models.error.length > 0
+                text: models.error
+                color: Theme.danger
+                font.pixelSize: Theme.sizeCaption
+                wrapMode: Text.Wrap
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: models.locked && models.state !== 0
+                text: "模型由 --model 或 IME_LLAMA_MODEL 指定，無法在這裡切換。"
+                color: Theme.textDim
+                font.pixelSize: Theme.sizeCaption
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
     Sheet {
         id: downloadDialog
         width: Math.min(520, Overlay.overlay ? Overlay.overlay.width - 48 : 520)
@@ -507,7 +491,7 @@ Item {
                                         Icon {
                                             name: "check"
                                             size: 14
-                                            weight: 2
+                                            weight: 1.6
                                             color: Theme.accent
                                         }
                                         Text {

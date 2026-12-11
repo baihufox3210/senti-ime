@@ -8,7 +8,7 @@ Item {
     property string name: ""
     property color color: Theme.text
     property real size: 18
-    property real weight: 1.6
+    property real weight: 1.3
 
     readonly property var paths: ({
         "words": "M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5Z M13 4h5.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H13Z M6.5 8h2 M6.5 11h2 M15.5 8h2 M15.5 11h2",

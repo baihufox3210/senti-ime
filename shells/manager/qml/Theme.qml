@@ -50,11 +50,8 @@ QtObject {
     readonly property color brandBlue: "#5b9bff"
 
     readonly property int radius: 8
-    readonly property int radiusCard: 12
-    readonly property int radiusDialog: 16
     readonly property int pad: 16
     readonly property int gutter: 28
-    readonly property int contentWidth: 760
     readonly property int controlHeight: 34
 
     readonly property int sizeTitle: 22

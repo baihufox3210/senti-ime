@@ -17,7 +17,7 @@ Sheet {
         Rectangle {
             Layout.preferredWidth: 40
             Layout.preferredHeight: 40
-            radius: 20
+            radius: Theme.radius
             color: Theme.dangerSoft
             Icon {
                 anchors.centerIn: parent
