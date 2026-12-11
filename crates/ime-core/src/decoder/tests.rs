@@ -537,3 +537,48 @@ fn candidates_ending_at_lists_words_that_end_there() {
     assert_eq!(first, ["天"]);
     assert!(d.candidates_ending_at(&spans, &lex, 5).is_empty());
 }
+
+fn paired(pairs: &[(&str, &str, f32)]) -> MemLexicon {
+    lex("一\tㄧ\t100\n衣\tㄧ\t50\n二\tㄦˋ\t100\n貳\tㄦˋ\t50\n").with_bigrams(
+        pairs
+            .iter()
+            .map(|&(a, b, w)| ((a.to_string(), b.to_string()), w))
+            .collect(),
+    )
+}
+
+#[test]
+fn bigram_from_a_runner_up_word_can_win() {
+    let lex = paired(&[("衣", "貳", 3.0)]);
+    let spans = zh_run(&["ㄧ", "ㄦˋ"]);
+    assert_eq!(texts(&decode(&spans, &lex)), ["衣", "貳"]);
+}
+
+#[test]
+fn nbest_costs_include_bigrams_and_agree_with_decode() {
+    let lex = paired(&[("衣", "貳", 3.0), ("一", "貳", 0.5)]);
+    let spans = zh_run(&["ㄧ", "ㄦˋ"]);
+    let dec = Decoder::default();
+    let all = dec.nbest_scored(&spans, &lex, &[], 4);
+    assert_eq!(sentence(&all[0].1), sentence(&decode(&spans, &lex)));
+    for (cost, segs) in &all {
+        let want = dec.path_cost(segs, &lex, Before::Nothing, None).unwrap();
+        assert!(
+            (cost - want).abs() < 1e-4,
+            "{} {cost} {want}",
+            sentence(segs)
+        );
+    }
+    assert!(all.windows(2).all(|w| w[0].0 <= w[1].0 + 1e-6));
+}
+
+#[test]
+fn words_around_a_window_change_its_ranking() {
+    let lex = paired(&[("貳", "衣", 3.0), ("衣", "一", 3.0)]);
+    let spans = zh_run(&["ㄧ"]);
+    let dec = Decoder::default();
+    let top = |before, next| sentence(&dec.nbest_between(&spans, &lex, &[], 1, before, next)[0].1);
+    assert_eq!(top(Before::Nothing, None), "一");
+    assert_eq!(top(Before::Word("貳"), None), "衣");
+    assert_eq!(top(Before::Nothing, Some("一")), "衣");
+}

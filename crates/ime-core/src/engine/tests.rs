@@ -1575,3 +1575,31 @@ fn the_model_can_be_switched_on_after_start() {
     type_str(&mut e, "su3");
     assert!(e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
 }
+
+#[test]
+fn a_joint_model_edit_is_not_undone_piece_by_piece() {
+    let src = "上\tㄕㄤˋ\t100\n上千\tㄕㄤˋ ㄑㄧㄢ\t20\n千\tㄑㄧㄢ\t10\n簽名\tㄑㄧㄢ ㄇㄧㄥˊ\t30\n名\tㄇㄧㄥˊ\t30\n";
+    let base = MemLexicon::from_tsv(src)
+        .unwrap()
+        .with_bigrams(HashMap::from([(("上千".into(), "名".into()), 3.0)]));
+    let mut e = Engine::new(
+        Box::new(Dachen),
+        Arc::new(base),
+        Arc::new(EnglishLexicon::default()),
+        EngineConfig::default(),
+    );
+    focus(&mut e, 0);
+    type_str(&mut e, "g;4fu0 au/6");
+    assert_eq!(e.composition(CTX), "上千名");
+    let job = last_job(&mut e);
+    let best = job.candidates.iter().position(|c| c == "上簽名");
+    assert!(best.is_some(), "{:?}", job.candidates);
+    assert!(
+        e.apply_llm(LlmResult {
+            best,
+            ..LlmResult::empty(&job)
+        })
+        .is_some()
+    );
+    assert_eq!(e.composition(CTX), "上簽名");
+}

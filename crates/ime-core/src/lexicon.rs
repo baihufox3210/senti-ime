@@ -1,4 +1,5 @@
 use crate::syllable::{Syllable, Tone};
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
@@ -146,6 +147,10 @@ pub trait Lexicon: Send + Sync {
         0.0
     }
 
+    fn bigram_cap(&self, _prev: &str) -> Option<f32> {
+        Some(f32::INFINITY)
+    }
+
     fn completions(&self, _typed: &[Syllable], _before: &str, _n: usize) -> Vec<Completion> {
         Vec::new()
     }
@@ -185,20 +190,22 @@ pub fn bigram_before(lex: &dyn Lexicon, prev: &str, after: &str) -> f32 {
 }
 
 /// Read-only word-pair table, compact enough for millions of pairs: words are interned once and
-/// each pair is a sorted `(prev id, next id)` key with an f32 bonus (12 bytes per pair, versus
-/// roughly 100 for nested string maps).
+/// each pair is a next id inside its previous word's sorted block with an f32 bonus (8 bytes per
+/// pair, versus roughly 100 for nested string maps).
 #[derive(Debug, Default)]
 pub struct PairTable {
-    ids: HashMap<Box<str>, u32>,
-    keys: Vec<u64>,
+    ids: FxHashMap<Box<str>, u32>,
+    starts: Vec<u32>,
+    next: Vec<u32>,
     bonus: Vec<f32>,
+    caps: Vec<Option<f32>>,
 }
 
 impl PairTable {
     pub fn from_tsv(text: &str) -> Result<Self, String> {
-        let mut ids: HashMap<Box<str>, u32> = HashMap::new();
+        let mut ids: FxHashMap<Box<str>, u32> = FxHashMap::default();
         let mut rows: Vec<(u64, f32)> = Vec::new();
-        let id = |w: &str, ids: &mut HashMap<Box<str>, u32>| {
+        let id = |w: &str, ids: &mut FxHashMap<Box<str>, u32>| {
             let n = ids.len() as u32;
             *ids.entry(w.into()).or_insert(n)
         };
@@ -220,10 +227,22 @@ impl PairTable {
         rows.sort_unstable_by_key(|r| r.0);
         rows.dedup_by_key(|r| r.0);
         ids.shrink_to_fit();
+        let mut caps: Vec<Option<f32>> = vec![None; ids.len()];
+        let mut starts = vec![0u32; ids.len() + 1];
+        for &(key, w) in &rows {
+            let prev = (key >> 32) as usize;
+            caps[prev] = Some(caps[prev].unwrap_or(0.0).max(w));
+            starts[prev + 1] += 1;
+        }
+        for i in 0..ids.len() {
+            starts[i + 1] += starts[i];
+        }
         Ok(PairTable {
             ids,
-            keys: rows.iter().map(|r| r.0).collect(),
+            starts,
+            next: rows.iter().map(|r| r.0 as u32).collect(),
             bonus: rows.iter().map(|r| r.1).collect(),
+            caps,
         })
     }
 
@@ -231,16 +250,25 @@ impl PairTable {
         let (Some(&a), Some(&b)) = (self.ids.get(prev), self.ids.get(next)) else {
             return 0.0;
         };
-        let key = (u64::from(a) << 32) | u64::from(b);
-        self.keys.binary_search(&key).map_or(0.0, |i| self.bonus[i])
+        let (lo, hi) = (
+            self.starts[a as usize] as usize,
+            self.starts[a as usize + 1] as usize,
+        );
+        self.next[lo..hi]
+            .binary_search(&b)
+            .map_or(0.0, |i| self.bonus[lo + i])
+    }
+
+    pub fn cap(&self, prev: &str) -> Option<f32> {
+        self.ids.get(prev).and_then(|&a| self.caps[a as usize])
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.next.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.next.is_empty()
     }
 }
 
@@ -250,7 +278,7 @@ pub struct MemLexicon {
     common: Arc<HashSet<Syllable>>,
     boost: HashMap<String, f32>,
     weights: Arc<HashMap<String, f32>>,
-    bigrams: Arc<HashMap<String, HashMap<String, f32>>>,
+    bigrams: Arc<FxHashMap<String, FxHashMap<String, f32>>>,
     corpus_bigrams: Arc<PairTable>,
     total: f64,
     user: Arc<Index>,
@@ -451,7 +479,7 @@ impl MemLexicon {
     }
 
     pub fn with_bigrams(&self, pairs: HashMap<(String, String), f32>) -> Self {
-        let mut bigrams: HashMap<String, HashMap<String, f32>> = HashMap::new();
+        let mut bigrams: FxHashMap<String, FxHashMap<String, f32>> = FxHashMap::default();
         for ((prev, next), w) in pairs {
             bigrams.entry(prev).or_default().insert(next, w);
         }
@@ -604,6 +632,17 @@ impl Lexicon for MemLexicon {
             .copied()
             .unwrap_or(0.0);
         user + self.corpus_bigrams.get(prev, next)
+    }
+
+    fn bigram_cap(&self, prev: &str) -> Option<f32> {
+        let user = self
+            .bigrams
+            .get(prev)
+            .map(|m| m.values().fold(0.0, |a: f32, &w| a.max(w)));
+        match (user, self.corpus_bigrams.cap(prev)) {
+            (None, None) => None,
+            (u, c) => Some(u.unwrap_or(0.0) + c.unwrap_or(0.0)),
+        }
     }
 }
 

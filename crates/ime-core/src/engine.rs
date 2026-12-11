@@ -1,5 +1,5 @@
 use crate::context::ContextBuffer;
-use crate::decoder::{Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
+use crate::decoder::{Before, Candidate, DecodeConfig, Decoder, Lock, SegKind, Segment};
 use crate::english;
 use crate::keymap::Keymap;
 use crate::lexicon::{EnglishLexicon, Lexicon, bigram_after, bigram_before, context_tail};
@@ -773,37 +773,24 @@ impl Engine {
     }
 
     /// A language-model edit made while a word was still being typed must not pin it: once the user
-    /// types more and the decoder (without those edits) reads the range as part of a longer word,
-    /// the edit is re-decided. The cheapest reading that keeps the edited characters (possibly inside
-    /// a longer word) wins if it costs at most `ABSORB_MARGIN` more than the free reading; the edit
-    /// then moves onto that longer word (加 → 加劇 rather than 加具 or 家具). Otherwise the edit is
-    /// dropped: after ㄔㄨㄥˊ the model may turn 蟲 into 從, and when ㄒㄧㄣ follows, keeping 從 would
-    /// force the much costlier 從新 over 重新. Edits the user made (locked) are always kept.
+    /// types more and the decoder (keeping the other edits, without this one) reads the range as part
+    /// of a longer word, the edit is re-decided. The cheapest reading that keeps the edited characters
+    /// (possibly inside a longer word) wins if it costs at most `ABSORB_MARGIN` more than the free
+    /// reading; the edit then moves onto that longer word (加 → 加劇 rather than 加具 or 家具).
+    /// Otherwise the edit is dropped: after ㄔㄨㄥˊ the model may turn 蟲 into 從, and when ㄒㄧㄣ
+    /// follows, keeping 從 would force the much costlier 從新 over 重新. Edits the user made (locked)
+    /// are always kept, and the other edits stay so that a joint edit (上千｜名 → 上｜簽名) is not
+    /// undone piece by piece.
     fn drop_absorbed_auto(s: &mut CtxState, spans: &[Span], lex: &dyn Lexicon) {
-        if !s.overrides.values().any(|o| o.auto && !o.locked) {
-            return;
-        }
-        let base = s.locks(false);
-        let nbest = s.decoder.nbest_scored(spans, lex, &base, ABSORB_NBEST);
-        let Some((free_cost, free)) = nbest.first() else {
-            return;
-        };
-        let absorbed: Vec<(usize, usize)> = s
+        let autos: Vec<(usize, usize)> = s
             .overrides
             .iter()
-            .filter(|&(&(b, e), o)| {
-                o.auto
-                    && !o.locked
-                    && free.iter().any(|g| {
-                        // Wait while the absorbing word is still being typed (pending syllable).
-                        !g.pending
-                            && g.raw.start <= b
-                            && e <= g.raw.end
-                            && (g.raw.start, g.raw.end) != (b, e)
-                    })
-            })
+            .filter(|(_, o)| o.auto && !o.locked)
             .map(|(&k, _)| k)
             .collect();
+        if autos.is_empty() {
+            return;
+        }
         let syllables = |from: usize, to: usize| {
             spans
                 .iter()
@@ -812,10 +799,32 @@ impl Engine {
                 })
                 .count()
         };
-        for (b, e) in absorbed {
-            let Some(o) = s.overrides.remove(&(b, e)) else {
+        let mut moves = Vec::new();
+        for &(b, e) in &autos {
+            let o = &s.overrides[&(b, e)];
+            let base: Vec<Lock> = s
+                .overrides
+                .iter()
+                .filter(|&(&k, x)| x.locked || (x.auto && k != (b, e)))
+                .map(|(&(lb, le), x)| Lock {
+                    raw: lb..le,
+                    text: x.text.clone(),
+                })
+                .collect();
+            let nbest = s.decoder.nbest_scored(spans, lex, &base, ABSORB_NBEST);
+            let Some((free_cost, free)) = nbest.first() else {
                 continue;
             };
+            let absorbed = free.iter().any(|g| {
+                // Wait while the absorbing word is still being typed (pending syllable).
+                !g.pending
+                    && g.raw.start <= b
+                    && e <= g.raw.end
+                    && (g.raw.start, g.raw.end) != (b, e)
+            });
+            if !absorbed {
+                continue;
+            }
             // Cheapest path whose word covering [b, e) shows the edited characters there.
             let keep = nbest.iter().find_map(|(cost, sent)| {
                 let g = sent.iter().find(|g| g.raw.start <= b && e <= g.raw.end)?;
@@ -837,9 +846,14 @@ impl Engine {
                     .next()?;
                 Some((cost, b..e, o.text.clone()))
             });
-            if let Some((cost, raw, text)) = keep
-                && cost - free_cost <= ABSORB_MARGIN
-            {
+            let target = keep
+                .filter(|(cost, _, _)| cost - free_cost <= ABSORB_MARGIN)
+                .map(|(_, raw, text)| (raw, text));
+            moves.push(((b, e), target));
+        }
+        for (key, target) in moves {
+            s.overrides.remove(&key);
+            if let Some((raw, text)) = target {
                 s.overrides.insert(
                     (raw.start, raw.end),
                     Override {

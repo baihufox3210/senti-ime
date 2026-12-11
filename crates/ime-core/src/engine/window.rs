@@ -15,42 +15,58 @@ pub(super) struct WindowEdit {
     pub(super) alts: Vec<WordEdit>,
 }
 
-pub(super) fn known_cost(segs: &[Segment], lex: &dyn Lexicon, cfg: &DecodeConfig) -> Option<f32> {
-    segs.iter()
-        .map(|g| {
-            lex.lookup(&g.syllables)
-                .into_iter()
-                .find(|e| e.text == g.text)
-                .map(|e| e.cost + cfg.segment_penalty)
-        })
-        .sum()
+fn before_window(s: &CtxState, i: usize) -> Before<'_> {
+    match i.checked_sub(1).map(|h| &s.segments[h]) {
+        None if s.decoder.lead().is_empty() => Before::Nothing,
+        None => Before::Text(s.decoder.lead()),
+        Some(g) if g.kind == SegKind::Zh => Before::Word(&g.text),
+        Some(_) => Before::Nothing,
+    }
+}
+
+fn after_window(s: &CtxState, j: usize) -> Option<&str> {
+    s.segments
+        .get(j + 1)
+        .filter(|g| g.kind == SegKind::Zh && !g.locked && !g.auto_corrected)
+        .map(|g| g.text.as_str())
 }
 
 pub(super) fn window_edits(s: &CtxState, lex: &dyn Lexicon, parts: &[String]) -> Vec<WindowEdit> {
     let segs = &s.segments;
-    let cfg = s.decoder.config();
     let editable = |g: &Segment| g.kind == SegKind::Zh && !g.pending && !g.locked;
     let mut out: Vec<WindowEdit> = Vec::new();
     for i in 0..segs.len() {
+        let mut ends = Vec::new();
         let mut syllables = 0;
-        for j in i..segs.len().min(i + WINDOW_SEGMENTS) {
-            if !editable(&segs[j]) {
+        for (j, g) in segs.iter().enumerate().take(i + WINDOW_SEGMENTS).skip(i) {
+            if !editable(g) {
                 break;
             }
-            syllables += segs[j].syllables.len();
+            syllables += g.syllables.len();
             if syllables > WINDOW_SYLLABLES {
                 break;
             }
-            let raw = segs[i].raw.start..segs[j].raw.end;
-            let spans: Vec<Span> = s
-                .spans
-                .iter()
-                .filter(|sp| sp.start >= raw.start && sp.end <= raw.end)
-                .cloned()
-                .collect();
-            let paths = s.decoder.nbest_scored(&spans, lex, &[], WINDOW_NBEST);
+            ends.push((j, syllables));
+        }
+        let Some(&(last, _)) = ends.last() else {
+            continue;
+        };
+        let raw = segs[i].raw.start..segs[last].raw.end;
+        let spans: Vec<Span> = s
+            .spans
+            .iter()
+            .filter(|sp| sp.start >= raw.start && sp.end <= raw.end)
+            .cloned()
+            .collect();
+        let before = before_window(s, i);
+        let prefixes = s.decoder.prefixes(&spans, lex, before);
+        for (j, syllables) in ends {
+            let next = after_window(s, j);
+            let paths = prefixes.nbest(syllables, WINDOW_NBEST, next);
             let shown: String = parts[i..=j].concat();
-            let Some(base) = known_cost(&segs[i..=j], lex, cfg)
+            let Some(base) = s
+                .decoder
+                .path_cost(&segs[i..=j], lex, before, next)
                 .or_else(|| {
                     paths
                         .iter()

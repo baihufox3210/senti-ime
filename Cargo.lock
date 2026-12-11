@@ -296,6 +296,7 @@ name = "ime-core"
 version = "0.2.1"
 dependencies = [
  "ime-protocol",
+ "rustc-hash",
 ]
 
 [[package]]
