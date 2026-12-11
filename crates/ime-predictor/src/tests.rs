@@ -782,3 +782,57 @@ fn handle_submits_from_other_threads() {
         .unwrap();
     assert_eq!((r.ctx, r.generation), (1, 3));
 }
+
+#[test]
+fn reload_swaps_the_model_and_a_failed_reload_keeps_the_old_one() {
+    struct Source(Arc<Mutex<Vec<Option<&'static str>>>>);
+    impl ModelSource for Source {
+        fn load(&mut self) -> Option<Box<dyn LanguageModel>> {
+            let next = self.0.lock().unwrap().remove(0)?;
+            Some(Box::new(FakeModel {
+                prefer: vec![(next.into(), 9.0)],
+                ghost: None,
+            }))
+        }
+    }
+    let plan = Arc::new(Mutex::new(vec![Some("c"), None]));
+    let worker = PredictorWorker::spawn_reloadable(
+        Predictor::new(
+            Box::new(FakeModel {
+                prefer: vec![("b".into(), 9.0)],
+                ghost: None,
+            }),
+            PredictorConfig {
+                debounce: Duration::ZERO,
+                ..PredictorConfig::default()
+            },
+        ),
+        None,
+        Box::new(Source(Arc::clone(&plan))),
+    );
+    let best = |generation: u64| {
+        let mut j = job(&["a", "b", "c"]);
+        j.generation = generation;
+        worker.submit(j);
+        worker
+            .results()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .best
+    };
+    let drained = |left: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while plan.lock().unwrap().len() > left {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    assert_eq!(best(1), Some(1));
+    worker.handle().reload();
+    drained(1);
+    assert_eq!(best(2), Some(2));
+    worker.handle().reload();
+    drained(0);
+    assert_eq!(best(3), Some(2));
+}

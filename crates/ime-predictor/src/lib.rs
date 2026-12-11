@@ -331,6 +331,10 @@ impl Predictor {
 pub trait ModelSource: Send {
     fn load(&mut self) -> Option<Box<dyn LanguageModel>>;
 
+    fn reload(&mut self) -> Option<Box<dyn LanguageModel>> {
+        self.load()
+    }
+
     fn unloaded(&mut self) {}
 }
 
@@ -338,6 +342,7 @@ enum Next {
     Job(LlmJob),
     Idle,
     Wanted,
+    Reload,
 }
 
 #[derive(Default)]
@@ -345,6 +350,7 @@ struct Queue {
     pending: HashMap<CtxId, (LlmJob, Instant)>,
     order: Vec<CtxId>,
     latest: HashMap<CtxId, u64>,
+    reload: bool,
     closed: bool,
 }
 
@@ -362,7 +368,7 @@ pub struct PredictorWorker {
 
 impl PredictorWorker {
     pub fn spawn(predictor: Predictor) -> Self {
-        Self::start(predictor, None)
+        Self::start(predictor, None, None)
     }
 
     pub fn spawn_unloading(
@@ -370,12 +376,21 @@ impl PredictorWorker {
         idle: Duration,
         source: Box<dyn ModelSource>,
     ) -> Self {
-        Self::start(predictor, Some((idle, source)))
+        Self::start(predictor, Some(idle), Some(source))
+    }
+
+    pub fn spawn_reloadable(
+        predictor: Predictor,
+        idle: Option<Duration>,
+        source: Box<dyn ModelSource>,
+    ) -> Self {
+        Self::start(predictor, idle, Some(source))
     }
 
     fn start(
         mut predictor: Predictor,
-        mut unload: Option<(Duration, Box<dyn ModelSource>)>,
+        idle: Option<Duration>,
+        mut source: Option<Box<dyn ModelSource>>,
     ) -> Self {
         let shared = Arc::new(Shared::default());
         let (tx, results): (Sender<LlmResult>, _) = mpsc::channel();
@@ -386,22 +401,20 @@ impl PredictorWorker {
                 predictor.model.warm_up();
                 let mut debounce = predictor.debounce();
                 let mut loaded = true;
-                let idle_after = |unload: &Option<(Duration, _)>| {
-                    unload.as_ref().map(|(idle, _)| Instant::now() + *idle)
-                };
-                let mut idle_at = idle_after(&unload);
+                let idle_after = || idle.map(|idle| Instant::now() + idle);
+                let mut idle_at = idle_after();
                 loop {
                     match worker.next(debounce, idle_at.filter(|_| loaded), !loaded) {
                         None => break,
                         Some(Next::Idle) => {
                             predictor.model = Box::new(NullModel);
                             loaded = false;
-                            if let Some((_, source)) = unload.as_mut() {
+                            if let Some(source) = source.as_mut() {
                                 source.unloaded();
                             }
                         }
                         Some(Next::Wanted) => {
-                            if let Some((_, source)) = unload.as_mut()
+                            if let Some(source) = source.as_mut()
                                 && let Some(mut model) = source.load()
                             {
                                 model.warm_up();
@@ -409,7 +422,18 @@ impl PredictorWorker {
                                 debounce = predictor.debounce();
                             }
                             loaded = true;
-                            idle_at = idle_after(&unload);
+                            idle_at = idle_after();
+                        }
+                        Some(Next::Reload) => {
+                            if let Some(source) = source.as_mut()
+                                && let Some(mut model) = source.reload()
+                            {
+                                model.warm_up();
+                                predictor.model = model;
+                                debounce = predictor.debounce();
+                                loaded = true;
+                                idle_at = idle_after();
+                            }
                         }
                         Some(Next::Job(job)) => {
                             let stale = || !worker.is_current(&job);
@@ -417,7 +441,7 @@ impl PredictorWorker {
                             predictor.work(&job, &stale, &send);
                             worker.finish(&job);
                             if !job.is_priming() {
-                                idle_at = idle_after(&unload);
+                                idle_at = idle_after();
                             }
                         }
                     }
@@ -467,6 +491,10 @@ impl PredictorHandle {
     pub fn cancel(&self, ctx: CtxId) {
         self.shared.cancel(ctx);
     }
+
+    pub fn reload(&self) {
+        self.shared.reload();
+    }
 }
 
 impl Shared {
@@ -491,6 +519,11 @@ impl Shared {
         q.latest.remove(&ctx);
     }
 
+    fn reload(&self) {
+        self.lock().reload = true;
+        self.ready.notify_one();
+    }
+
     fn finish(&self, job: &LlmJob) {
         let mut q = self.lock();
         if q.latest.get(&job.ctx) == Some(&job.generation) && !q.pending.contains_key(&job.ctx) {
@@ -511,6 +544,10 @@ impl Shared {
         loop {
             if q.closed {
                 return None;
+            }
+            if q.reload {
+                q.reload = false;
+                return Some(Next::Reload);
             }
             if eager && q.pending.values().any(|(job, _)| !job.is_priming()) {
                 return Some(Next::Wanted);
