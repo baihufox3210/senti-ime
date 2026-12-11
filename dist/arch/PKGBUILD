@@ -28,13 +28,14 @@ sha256sums=('c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428'
             '19214bcd94eee806608ace8feb8ec469f4c5268c399a094f3e5eace3c1fcbccc')
 
 _root=$(realpath "$startdir/../..")
+_march=${SENTI_MARCH:-native}
 
 _env() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/target"
-  export RUSTFLAGS="$RUSTFLAGS -C target-cpu=native"
-  export CFLAGS="${CFLAGS//-march=x86-64/-march=native}"
-  export CXXFLAGS="${CXXFLAGS//-march=x86-64/-march=native}"
+  export RUSTFLAGS="$RUSTFLAGS -C target-cpu=$_march"
+  export CFLAGS="${CFLAGS//-march=x86-64/-march=$_march}"
+  export CXXFLAGS="${CXXFLAGS//-march=x86-64/-march=$_march}"
 }
 
 build() {
