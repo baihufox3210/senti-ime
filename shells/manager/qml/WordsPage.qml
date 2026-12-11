@@ -8,6 +8,10 @@ Item {
 
     signal notify(string message)
 
+    function activate() {
+        wordField.forceActiveFocus()
+    }
+
     function submit() {
         const text = wordField.text.trim()
         if (text.length === 0) {
@@ -48,18 +52,18 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    Field {
+                    ImeInput {
                         id: wordField
                         Layout.fillWidth: true
                         Layout.preferredWidth: 2
                         placeholderText: "詞（例如 王小明）"
                         onAccepted: root.submit()
                     }
-                    Field {
+                    ZhuyinField {
                         id: zhuyinField
                         Layout.fillWidth: true
                         Layout.preferredWidth: 3
-                        placeholderText: "注音（可留空）"
+                        placeholderText: "注音（可留空，直接用注音鍵盤輸入）"
                         onAccepted: root.submit()
                     }
                     Btn {
@@ -71,7 +75,7 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "注音以空格分隔，例如 ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ。留空時依詞庫自動填入最常用的讀音。"
+                    text: "注音欄依大千鍵位直接打出注音符號，打完聲調會自動分隔，一聲按空白鍵，例如 ㄨㄤˊ ㄒㄧㄠˇ ㄇㄧㄥˊ。留空時依詞庫自動填入最常用的讀音。"
                     color: Theme.textDim
                     font.pixelSize: 12
                     wrapMode: Text.Wrap

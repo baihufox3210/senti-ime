@@ -45,6 +45,7 @@ qt_add_qml_module(senti-ime-manager
     qml/Btn.qml
     qml/ThemeToggle.qml
     qml/Field.qml
+    qml/ZhuyinField.qml
     qml/ImeInput.qml
     qml/ConfirmDialog.qml
     qml/WordsPage.qml
