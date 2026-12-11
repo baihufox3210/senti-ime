@@ -679,10 +679,6 @@ impl LanguageModel for LlamaModel {
     fn name(&self) -> &str {
         "llama.cpp"
     }
-
-    fn accelerated(&self) -> bool {
-        self.on_gpu
-    }
 }
 
 impl Drop for LlamaModel {

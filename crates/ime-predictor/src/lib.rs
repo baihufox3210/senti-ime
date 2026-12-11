@@ -28,10 +28,6 @@ pub trait LanguageModel: Send {
     }
 
     fn warm_up(&mut self) {}
-
-    fn accelerated(&self) -> bool {
-        false
-    }
 }
 
 pub struct NullModel;
@@ -61,7 +57,6 @@ pub struct PredictorConfig {
     pub completion_floor: f32,
     pub max_context_chars: usize,
     pub debounce: Duration,
-    pub gpu_debounce: Duration,
 }
 
 impl Default for PredictorConfig {
@@ -76,7 +71,6 @@ impl Default for PredictorConfig {
             completion_floor: -5.5,
             max_context_chars: 200,
             debounce: Duration::from_millis(15),
-            gpu_debounce: Duration::from_millis(15),
         }
     }
 }
@@ -150,11 +144,7 @@ impl Predictor {
     }
 
     pub fn debounce(&self) -> Duration {
-        if self.model.accelerated() {
-            self.cfg.gpu_debounce
-        } else {
-            self.cfg.debounce
-        }
+        self.cfg.debounce
     }
 
     pub fn model_name(&self) -> &str {
@@ -1199,40 +1189,6 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    #[test]
-    fn accelerated_models_wait_less() {
-        struct Gpu;
-        impl LanguageModel for Gpu {
-            fn score(&mut self, _: &str, _: &[String]) -> Option<Vec<f32>> {
-                None
-            }
-            fn predict(
-                &mut self,
-                _: &str,
-                _: usize,
-                _: f32,
-                _: &dyn Fn() -> bool,
-            ) -> Option<String> {
-                None
-            }
-            fn name(&self) -> &str {
-                "gpu"
-            }
-            fn accelerated(&self) -> bool {
-                true
-            }
-        }
-        let cfg = PredictorConfig::default();
-        assert_eq!(
-            Predictor::new(Box::new(Gpu), cfg.clone()).debounce(),
-            cfg.gpu_debounce
-        );
-        assert_eq!(
-            Predictor::new(Box::new(NullModel), cfg.clone()).debounce(),
-            cfg.debounce
-        );
     }
 
     #[test]
