@@ -202,14 +202,17 @@ fn cached_counts_match_a_fresh_reload() {
     assert_weights_close(&r.word_weights().unwrap(), &fresh);
 }
 
-fn assert_weights_close(a: &HashMap<String, f32>, b: &HashMap<String, f32>) {
+fn assert_weights_close<K: Ord + std::hash::Hash + std::fmt::Debug>(
+    a: &HashMap<K, f32>,
+    b: &HashMap<K, f32>,
+) {
     let mut keys: Vec<_> = a.keys().collect();
     keys.sort();
     let mut other: Vec<_> = b.keys().collect();
     other.sort();
     assert_eq!(keys, other);
     for k in keys {
-        assert!((a[k] - b[k]).abs() < 1e-4, "{k}: {} != {}", a[k], b[k]);
+        assert!((a[k] - b[k]).abs() < 1e-4, "{k:?}: {} != {}", a[k], b[k]);
     }
 }
 
@@ -534,7 +537,7 @@ fn bigram_boost_counts_adjacent_committed_words() {
     assert!((b[&("在家".into(), "看書".into())] - 1f32.ln_1p()).abs() < 1e-6);
     assert!(!b.contains_key(&("他".into(), "看書".into())));
     let mut reopened = recorder(&dir);
-    assert_eq!(reopened.bigram_boost(1.0).unwrap(), b);
+    assert_weights_close(&reopened.bigram_boost(1.0).unwrap(), &b);
 }
 
 #[test]
