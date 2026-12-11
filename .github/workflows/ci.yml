@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     runs-on: ubuntu-latest
@@ -19,7 +23,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo check --workspace --locked --features ime-daemon/llama
+      - run: cargo clippy --workspace --all-targets --locked --features ime-daemon/llama -- -D warnings
       - run: scripts/fetch_lexicon.sh "$RUNNER_TEMP/senti-ime"
       - run: |
           cargo run --release --locked -q -p ime-cli -- eval eval/cases.tsv
@@ -53,3 +57,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y cmake qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools
       - run: cmake -S shells/manager -B build/manager -DRUST_PROFILE=release
       - run: cmake --build build/manager
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I -m py_compile scripts/*.py eval/bench/compare.py
+      - run: shellcheck scripts/*.sh eval/bench/run.sh eval/lm/run.sh
+      - run: bash -n dist/arch/PKGBUILD
