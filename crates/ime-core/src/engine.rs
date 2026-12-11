@@ -217,6 +217,14 @@ impl Engine {
         self.cfg.costs.typo_fix = on;
     }
 
+    pub fn set_llm(&mut self, on: bool) {
+        self.cfg.enable_llm = on;
+    }
+
+    pub fn llm_enabled(&self) -> bool {
+        self.cfg.enable_llm
+    }
+
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
     }

@@ -1558,3 +1558,20 @@ fn ghost_text_is_stripped_of_control_characters() {
     };
     assert!(e.apply_llm(res).is_none());
 }
+
+#[test]
+fn the_model_can_be_switched_on_after_start() {
+    let off = EngineConfig {
+        enable_llm: false,
+        ..EngineConfig::default()
+    };
+    let mut e = engine_with(LEX, off);
+    assert!(!e.llm_enabled());
+    type_str(&mut e, "su3");
+    assert!(!e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
+
+    e.set_llm(true);
+    assert!(e.llm_enabled());
+    type_str(&mut e, "su3");
+    assert!(e.take_effects().iter().any(|f| matches!(f, Effect::Llm(_))));
+}
