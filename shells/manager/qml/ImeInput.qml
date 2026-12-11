@@ -7,12 +7,14 @@ FocusScope {
     property string text: ""
     property int cursor: 0
     property string placeholderText: ""
+    property bool framed: true
+    property int fontSize: Theme.sizeBody
     readonly property alias session: ime
     readonly property bool composing: ime.preedit.length > 0
 
     signal accepted
 
-    implicitHeight: Theme.controlHeight
+    implicitHeight: Theme.controlHeight + 2
     activeFocusOnTab: true
 
     function insert(value) {
@@ -85,12 +87,10 @@ FocusScope {
         }
     }
 
-    Rectangle {
+    FieldFrame {
         anchors.fill: parent
-        radius: Theme.radius
-        color: Theme.surface
-        border.width: root.activeFocus ? 2 : 1
-        border.color: root.activeFocus ? Theme.accent : Theme.border
+        visible: root.framed
+        focused: root.activeFocus
     }
 
     MouseArea {
@@ -135,8 +135,8 @@ FocusScope {
             anchors.verticalCenter: parent.verticalCenter
             visible: root.text.length === 0 && !root.composing
             text: ime.connected ? root.placeholderText : "無法連線到輸入法服務"
-            color: Theme.textDim
-            font.pixelSize: 14
+            color: Theme.textFaint
+            font.pixelSize: root.fontSize
         }
 
         Row {
@@ -149,7 +149,7 @@ FocusScope {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.beforeText
                 color: Theme.text
-                font.pixelSize: 14
+                font.pixelSize: root.fontSize
                 textFormat: Text.PlainText
             }
 
@@ -175,7 +175,7 @@ FocusScope {
                         anchors.verticalCenter: parent.verticalCenter
                         text: seg.modelData.text
                         textFormat: Text.PlainText
-                        font.pixelSize: 14
+                        font.pixelSize: root.fontSize
                         font.underline: (seg.modelData.style & 1) !== 0
                         font.italic: seg.ghost
                         font.bold: (seg.modelData.style & 4) !== 0
@@ -188,7 +188,7 @@ FocusScope {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.afterText
                 color: Theme.text
-                font.pixelSize: 14
+                font.pixelSize: root.fontSize
                 textFormat: Text.PlainText
             }
         }
@@ -197,9 +197,10 @@ FocusScope {
             id: caret
             x: content.x + root.caretX
             anchors.verticalCenter: parent.verticalCenter
-            width: 1.5
-            height: 18
-            color: Theme.text
+            width: 2
+            height: root.fontSize + 5
+            radius: 1
+            color: Theme.accent
             visible: root.activeFocus && blink
             property bool blink: true
 
@@ -213,17 +214,16 @@ FocusScope {
         }
     }
 
-    Rectangle {
+    Elevated {
         id: popup
         visible: ime.candidates.length > 0 && root.activeFocus
         z: 20
         x: Math.max(0, Math.min(viewport.x + content.x + root.caretX - 8, root.width - width))
-        y: -height - 6
-        width: Math.max(120, list.implicitWidth + 16)
+        y: -height - 8
+        width: Math.max(132, list.implicitWidth + 12)
         height: list.implicitHeight + 12
-        radius: Theme.radius
-        color: Theme.surface
-        border.color: Theme.border
+        radius: Theme.radius + 2
+        depth: 1.2
 
         Column {
             id: list
@@ -237,23 +237,34 @@ FocusScope {
                     required property string modelData
                     required property int index
                     readonly property bool selected: index === ime.candidateSelected
-                    width: Math.max(104, label.implicitWidth + 16)
-                    height: 28
-                    radius: 6
-                    color: selected ? Theme.accent : (hover.hovered ? Theme.surfaceHover : "transparent")
+                    width: Math.max(120, label.implicitWidth + 20)
+                    height: 30
+                    radius: Theme.radius - 2
+                    color: selected ? Theme.accent : (hover.hovered ? Theme.fill : "transparent")
 
                     HoverHandler { id: hover }
                     TapHandler { onTapped: ime.pickCandidate(cand.index) }
 
-                    Text {
+                    Row {
                         id: label
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
-                        anchors.leftMargin: 8
-                        text: (cand.index + 1) + ".  " + cand.modelData
-                        textFormat: Text.PlainText
-                        font.pixelSize: 14
-                        color: cand.selected ? Theme.accentText : Theme.text
+                        anchors.leftMargin: 10
+                        spacing: 10
+                        Text {
+                            anchors.baseline: candText.baseline
+                            text: cand.index + 1
+                            font.pixelSize: 11
+                            font.features: { "tnum": 1 }
+                            color: cand.selected ? Theme.alpha(Theme.accentText, 0.7) : Theme.textFaint
+                        }
+                        Text {
+                            id: candText
+                            text: cand.modelData
+                            textFormat: Text.PlainText
+                            font.pixelSize: root.fontSize + 1
+                            color: cand.selected ? Theme.accentText : Theme.text
+                        }
                     }
                 }
             }

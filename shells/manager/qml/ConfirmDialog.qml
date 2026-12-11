@@ -1,49 +1,60 @@
 import QtQuick
 import SentiManager
-import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-Dialog {
+Sheet {
     id: root
 
     property string message: ""
     property string confirmText: "確定"
     signal confirmed
 
-    modal: true
-    anchors.centerIn: Overlay.overlay
-    width: Math.min(360, Overlay.overlay ? Overlay.overlay.width - 32 : 360)
-    padding: Theme.pad
-
-    Overlay.modal: Rectangle { color: Theme.scrim }
-
-    background: Rectangle {
-        radius: Theme.radius + 4
-        color: Theme.surface
-        border.color: Theme.border
-    }
+    width: Math.min(380, Overlay.overlay ? Overlay.overlay.width - 32 : 380)
 
     contentItem: ColumnLayout {
-        spacing: Theme.pad
+        spacing: 0
 
+        Rectangle {
+            Layout.preferredWidth: 40
+            Layout.preferredHeight: 40
+            radius: 20
+            color: Theme.dangerSoft
+            Icon {
+                anchors.centerIn: parent
+                name: "alert"
+                size: 20
+                color: Theme.danger
+            }
+        }
         Text {
+            Layout.fillWidth: true
+            Layout.topMargin: 14
             text: root.title
             color: Theme.text
             font.pixelSize: 16
-            font.bold: true
-            Layout.fillWidth: true
+            font.weight: Font.DemiBold
+            wrapMode: Text.Wrap
         }
         Text {
+            Layout.fillWidth: true
+            Layout.topMargin: 6
             text: root.message
             color: Theme.textDim
+            font.pixelSize: 13
+            lineHeight: 1.25
             wrapMode: Text.Wrap
-            Layout.fillWidth: true
         }
         RowLayout {
-            Layout.alignment: Qt.AlignRight
+            Layout.fillWidth: true
+            Layout.topMargin: 22
             spacing: 8
-            Btn { text: "取消"; onClicked: root.close() }
             Btn {
+                Layout.fillWidth: true
+                text: "取消"
+                onClicked: root.close()
+            }
+            Btn {
+                Layout.fillWidth: true
                 text: root.confirmText
                 tone: "dangerSolid"
                 onClicked: { root.close(); root.confirmed() }

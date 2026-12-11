@@ -43,7 +43,14 @@ qt_add_qml_module(senti-ime-manager
     qml/Main.qml
     qml/Theme.qml
     qml/Btn.qml
+    qml/Icon.qml
+    qml/Logo.qml
+    qml/Card.qml
+    qml/Elevated.qml
+    qml/Sheet.qml
+    qml/PageHeader.qml
     qml/ThemeToggle.qml
+    qml/FieldFrame.qml
     qml/Field.qml
     qml/ZhuyinField.qml
     qml/ImeInput.qml
