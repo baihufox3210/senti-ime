@@ -8,6 +8,10 @@ Item {
 
     ListModel { id: messages }
 
+    function activate() {
+        input.forceActiveFocus()
+    }
+
     function send() {
         const text = input.text.trim()
         if (text.length === 0) return
@@ -125,7 +129,6 @@ Item {
                     Layout.fillWidth: true
                     placeholderText: "輸入訊息，按 Enter 送出"
                     onAccepted: root.send()
-                    Component.onCompleted: forceActiveFocus()
                 }
                 Text {
                     Layout.fillWidth: true

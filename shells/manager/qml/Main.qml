@@ -1,4 +1,5 @@
 import QtQuick
+import QtCore
 import SentiManager
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -16,9 +17,20 @@ ApplicationWindow {
 
     readonly property string themeMode: Theme.mode
     onThemeModeChanged: backend.applyColorScheme(themeMode)
-    Component.onCompleted: backend.applyColorScheme(themeMode)
+    Component.onCompleted: {
+        backend.applyColorScheme(themeMode)
+        pages.currentIndex = launch.opened ? 0 : 1
+        launch.opened = true
+        Qt.callLater(pages.activate)
+    }
 
-    readonly property var titles: ["輸入測試", "個人詞彙"]
+    readonly property var titles: ["個人詞彙", "輸入測試"]
+
+    Settings {
+        id: launch
+        category: "startup"
+        property bool opened: false
+    }
 
     function toast(message) {
         toastText.text = message
@@ -140,8 +152,15 @@ ApplicationWindow {
         anchors.left: sidebar.right
         anchors.right: parent.right
 
-        TestPage {}
+        function activate() {
+            const page = children[currentIndex]
+            if (page) page.activate()
+        }
+
+        onCurrentIndexChanged: Qt.callLater(activate)
+
         WordsPage { onNotify: message => window.toast(message) }
+        TestPage {}
     }
 
     Rectangle {
