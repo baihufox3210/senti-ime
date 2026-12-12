@@ -14,18 +14,20 @@ _chewing=v2026.3.22
 _freqwords=525f9b560de45753a5ea01069454e72e9aa541c6
 _model_rev=4bc4ea98f2ab6f974f117e6a0219be5a5fd110d5
 _model=senti-ime-v2-0.26B-Q4_K_M
-_bigram=19214bc
-_bigram_min=3
+_bigram=610b008
+_unigram=3f95c51
 source=("tsi-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/tsi.csv"
         "word-$_chewing.csv::https://raw.githubusercontent.com/chewing/libchewing-data/$_chewing/dict/chewing/word.csv"
         "en_50k-${_freqwords:0:7}.txt::https://raw.githubusercontent.com/hermitdave/FrequencyWords/$_freqwords/content/2018/en/en_50k.txt"
         "$_model-${_model_rev:0:7}.gguf::https://huggingface.co/baihufox/senti-ime-v2-0.26B/resolve/$_model_rev/$_model.gguf"
-        "bigram-$_bigram.tsv::https://github.com/baihufox3210/senti-ime/releases/download/data-bigram-$_bigram/bigram-$_bigram.tsv")
+        "bigram-$_bigram.tsv::https://github.com/baihufox3210/senti-ime/releases/download/data-bigram-$_bigram/bigram-$_bigram.tsv"
+        "unigram-$_unigram.tsv::https://github.com/baihufox3210/senti-ime/releases/download/data-unigram-$_unigram/unigram-$_unigram.tsv")
 sha256sums=('c889a1ac3ae1901b3f8f62748bc41b958f010bf995f7f88dbaf9e3494f341428'
             'da55b8e599c1389bc486453554f3410cf9c621d0ffff0ce38855698d26b3892a'
             '5351ff405b1126ef555791dd4d9798a48e3e9a501a9fc481a9da957752cfb458'
             'e38f243c6f6549a914bfbad6db95a6060ff729b035e51247b4a14c0e4d7d64f2'
-            '19214bcd94eee806608ace8feb8ec469f4c5268c399a094f3e5eace3c1fcbccc')
+            '610b0089e315fc7dccdaa0ab7c790889149b0ce0f1d0d09daad8dcc549e684f4'
+            '3f95c5132914d493e8cd9304dcebdb544f9f9c8308c095ad9cfc2e09781d6aaf')
 
 _root=$(realpath "$startdir/../..")
 _march=${SENTI_MARCH:-native}
@@ -50,7 +52,6 @@ build() {
   python3 -I scripts/convert_chewing.py \
     "$srcdir/tsi-$_chewing.csv" "$srcdir/word-$_chewing.csv" >"$srcdir/lexicon.tsv"
   python3 -I scripts/convert_english.py "$srcdir/en_50k-${_freqwords:0:7}.txt" >"$srcdir/english.txt"
-  awk -F'\t' -v min="$_bigram_min" '/^#/ || $3 >= min' "$srcdir/bigram-$_bigram.tsv" >"$srcdir/bigram.tsv"
 }
 
 check() {
@@ -67,7 +68,8 @@ package() {
     "$pkgdir/usr/lib/systemd/user/senti-ime-daemon.service"
   install -Dm644 "$srcdir/lexicon.tsv" "$pkgdir/usr/share/senti-ime/lexicon.tsv"
   install -Dm644 "$srcdir/english.txt" "$pkgdir/usr/share/senti-ime/english.txt"
-  install -Dm644 "$srcdir/bigram.tsv" "$pkgdir/usr/share/senti-ime/bigram.tsv"
+  install -Dm644 "$srcdir/bigram-$_bigram.tsv" "$pkgdir/usr/share/senti-ime/bigram.tsv"
+  install -Dm644 "$srcdir/unigram-$_unigram.tsv" "$pkgdir/usr/share/senti-ime/unigram.tsv"
   install -Dm644 "$srcdir/$_model-${_model_rev:0:7}.gguf" \
     "$pkgdir/usr/share/senti-ime/models/model.gguf"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

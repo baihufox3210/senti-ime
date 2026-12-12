@@ -127,6 +127,7 @@ Daemon options (`senti-ime-daemon --help`):
 |---|---|
 | `--lexicon FILE` | Chinese lexicon |
 | `--bigram FILE` | Corpus word-pair bonuses (optional; without it only your own word pairs are used) |
+| `--unigram FILE` | Corpus frequency corrections (optional; without it the lexicon frequencies are used as they are) |
 | `--english FILE` | English word list |
 | `--model FILE` | GGUF language model (or the environment variable `IME_LLAMA_MODEL`). Set `IME_LLAMA_LOG` to any value to show llama.cpp's log, which is silent by default |
 | `--llm-threads N` | Threads used by the language model |
@@ -173,7 +174,8 @@ The daemon looks for these files in `~/.local/share/senti-ime/` and then `/usr/s
 |---|---|---|
 | `lexicon.tsv` | Chinese lexicon: `word<TAB>zhuyin<TAB>frequency` | Built-in sample (a few dozen words) |
 | `english.txt` | English word list: one word per line, optional `<TAB>frequency` | Built-in sample (a few dozen words) |
-| `bigram.tsv` | Corpus word-pair bonuses: `previous<TAB>next<TAB>bonus` | Not used |
+| `bigram.tsv` | Corpus word-pair bonuses: `previous<TAB>next<TAB>bonus`, where `。` stands for the start or end of a sentence | Not used |
+| `unigram.tsv` | Corpus frequency corrections: `word<TAB>bonus` | Not used |
 | `models/model.gguf` | Language model (unless another one is chosen in the manager) | Language model disabled |
 
 See `data/zh/lexicon.sample.tsv` and `data/en/words.sample.txt` for the formats.
@@ -198,7 +200,7 @@ IME_LEXICON=~/.local/share/senti-ime/lexicon.tsv IME_ENGLISH=~/.local/share/sent
   cargo run --release -p ime-cli -- eval eval/homophones.tsv
 ```
 
-`ime-cli` reads `IME_LEXICON`, `IME_ENGLISH` and `IME_BIGRAM` (corpus word-pair bonuses, optional) for the data files, `IME_LLAMA_MODEL` for `--llm`, and `IME_LLAMA_LOG` to show llama.cpp's log. `IME_SWITCH_MARGIN`, `IME_COST_WEIGHT` and `IME_GHOST_MIN_PROB` override the model thresholds for tuning (see `ime-cli --help`).
+`ime-cli` reads `IME_LEXICON`, `IME_ENGLISH`, `IME_BIGRAM` (corpus word-pair bonuses, optional) and `IME_UNIGRAM` (corpus frequency corrections, optional) for the data files, `IME_LLAMA_MODEL` for `--llm`, and `IME_LLAMA_LOG` to show llama.cpp's log. `IME_SWITCH_MARGIN`, `IME_COST_WEIGHT` and `IME_GHOST_MIN_PROB` override the model thresholds for tuning (see `ime-cli --help`).
 
 The eval files are `keys<TAB>expected text[<TAB>text before the cursor]`. `eval/cases.tsv` and `eval/homophones.tsv` only hold cases that pass and guard against regressions; `eval/hard.tsv` lists everyday sentences the decoder alone still gets wrong, to track progress. Add `--llm` to run the cases through the full input engine with the language model:
 
@@ -238,7 +240,7 @@ git tag v0.3.0
 git push origin v0.3.0
 ```
 
-Running the workflow by hand from the Actions page builds the package without publishing it and keeps it as a workflow artifact. The corpus word-pair table is not in the repository; the PKGBUILD downloads it from the release `data-bigram-<hash>`.
+Running the workflow by hand from the Actions page builds the package without publishing it and keeps it as a workflow artifact. The corpus tables are not in the repository; the PKGBUILD downloads them from the releases `data-bigram-<hash>` and `data-unigram-<hash>`. `ime-cli ngram` builds both from a corpus.
 
 ## License
 

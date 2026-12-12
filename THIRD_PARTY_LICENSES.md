@@ -11,7 +11,7 @@ Last reviewed: 2026-12-05.
 | [libchewing-data](https://github.com/chewing/libchewing-data) lexicon | LGPL-2.1-or-later | Data file `lexicon.tsv`, downloaded at install time | Keep the notice; the file stays replaceable by the user |
 | [FrequencyWords](https://github.com/hermitdave/FrequencyWords) word list | CC-BY-SA-4.0 | Data file `english.txt`, downloaded at install time | Credit the authors and keep the converted list under CC-BY-SA-4.0 |
 | [senti-ime-v2-0.26B](https://huggingface.co/baihufox/senti-ime-v2-0.26B) model | CC-BY-NC-SA-4.0 | Data file `model.gguf`, downloaded at install time | Non-commercial use only; credit and share alike |
-| Corpus word-pair table | Statistics derived from ODC-By and generated text, see below | Data file `bigram.tsv`, packaged with the PKGBUILD | Credit the sources below |
+| Corpus word-pair and frequency tables | Statistics derived from ODC-By text, see below | Data files `bigram.tsv` and `unigram.tsv`, packaged with the PKGBUILD | Credit the source below |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | Statically linked into the daemon (`llama` feature) | Include the MIT notice |
 | Rust crates (151) | Permissive, see below | Statically linked into every binary | Include each crate's notice |
 | Qt 6 | LGPL-3.0 or commercial | Dynamically linked by `senti-ime-manager` | Link dynamically; allow relinking |
@@ -36,12 +36,12 @@ Nothing in the first three rows is compiled into a binary. The program reads the
 - **Origin of the data**: word counts from OpenSubtitles via OPUS. Downstream projects credit OpenSubtitles as well, so this file does the same.
 - **Conversion**: `scripts/convert_english.py` produces `english.txt`. Because CC-BY-SA is a share-alike license, the converted list must stay under CC-BY-SA-4.0.
 
-### Corpus word pairs
+### Corpus word pairs and frequency corrections
 
-- **File**: `bigram.tsv`, about 1.6 million word pairs with a log-ratio bonus. The PKGBUILD pins it by SHA-256 and keeps only the pairs with a bonus of at least 3 (about 400,000), packaged as `/usr/share/senti-ime/bigram.tsv`. Replaying the author's own typing history showed the smaller pairs did not help.
-- **What it contains**: only counts-derived numbers for pairs of lexicon words. It holds no sentences and no text from the corpus beyond the two words of each pair.
-- **Built from**: native Traditional Chinese web text (the zh-TW C4 corpus, ODC-By 1.0, which asks for attribution) and chat-style text written by Qwen models (Apache-2.0) and by Claude. Taiwan-Text-Excellence-2B is deliberately left out because it forbids commercial use.
-- **Not reproducible from this repository**: the corpus is several gigabytes and lives outside it, so the file is not committed. It is published as an asset of the GitHub release `data-bigram-19214bc`, which the PKGBUILD downloads and checks by SHA-256.
+- **Files**: `bigram.tsv`, about 2.8 million word pairs with a log-ratio bonus (`。` marks the start or end of a sentence), and `unigram.tsv`, about 110,000 words with the log ratio between their corpus and lexicon frequencies. Both are built by `ime-cli ngram` (pairs seen at least 5 times, weight 0.8) and packaged as `/usr/share/senti-ime/bigram.tsv` and `/usr/share/senti-ime/unigram.tsv`.
+- **What they contain**: only counts-derived numbers for lexicon words and pairs of them. They hold no sentences and no text from the corpus beyond the one or two words of each row.
+- **Built from**: native Traditional Chinese web text, the first two shards of [erhwenkuo/c4-chinese-zhtw](https://huggingface.co/datasets/erhwenkuo/c4-chinese-zhtw) (zh-TW C4, ODC-By 1.0, which asks for attribution).
+- **Not reproducible from this repository**: the corpus is about a gigabyte and lives outside it, so the files are not committed. They are published as assets of the GitHub releases `data-bigram-610b008` and `data-unigram-3f95c51`, which the PKGBUILD downloads and checks by SHA-256.
 
 ### Language model
 
