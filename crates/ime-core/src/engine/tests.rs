@@ -1603,3 +1603,40 @@ fn a_joint_model_edit_is_not_undone_piece_by_piece() {
     );
     assert_eq!(e.composition(CTX), "上簽名");
 }
+
+const LEX_TONES: &str = "可\tㄎㄜˇ\t1000\n殼\tㄎㄜˊ\t20\n咳\tㄎㄜˊ\t10\n了\tㄌㄜ˙\t100\n";
+
+#[test]
+fn llm_candidates_keep_the_typed_tone_of_single_characters() {
+    let mut e = engine_with(LEX_TONES, EngineConfig::default());
+    type_str(&mut e, "dk6xk7");
+    let job = last_job(&mut e);
+    assert_eq!(job.candidates[0], "殼了");
+    assert!(
+        job.candidates.iter().any(|c| c == "咳了"),
+        "{:?}",
+        job.candidates
+    );
+    assert!(
+        !job.candidates.iter().any(|c| c.starts_with('可')),
+        "{:?}",
+        job.candidates
+    );
+}
+
+const LEX_RETONED_WORD: &str =
+    "企管科\tㄑㄧˋ ㄍㄨㄢˇ ㄎㄜ\t1000\n氣管\tㄑㄧˋ ㄍㄨㄢˇ\t50\n咳\tㄎㄜˊ\t50\n科\tㄎㄜ\t10\n";
+
+#[test]
+fn a_word_matched_with_a_wrong_tone_leaves_the_typed_tones_tied_for_the_model() {
+    let mut e = engine_with(LEX_RETONED_WORD, EngineConfig::default());
+    type_str(&mut e, "fu4ej03dk6");
+    let job = last_job(&mut e);
+    assert_eq!(job.candidates[0], "企管科");
+    let i = job
+        .candidates
+        .iter()
+        .position(|c| c == "氣管咳")
+        .unwrap_or_else(|| panic!("{:?}", job.candidates));
+    assert_eq!(job.costs[i], Some(0.0));
+}

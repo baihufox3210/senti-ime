@@ -381,3 +381,17 @@ fn with_boost_shares_entries_and_leaves_the_original_unchanged() {
     assert_eq!(texts(&base.lookup(&syls("ㄐㄧㄚˇ"))), vec!["甲", "乙"]);
     assert_eq!(texts(&boosted.lookup(&syls("ㄐㄧㄚˇ"))), vec!["乙", "甲"]);
 }
+
+#[test]
+fn wrong_tone_characters_are_listed_but_do_not_read_as_typed() {
+    let lex = MemLexicon::from_tsv("可\tㄎㄜˇ\t1000\n咳\tㄎㄜˊ\t10\n").unwrap();
+    let typed = [Syllable::parse("ㄎㄜˊ").unwrap()];
+    assert!(lex.lookup(&typed).iter().any(|e| e.text == "可"));
+    assert!(lex.reads_as_typed("咳", &typed));
+    assert!(!lex.reads_as_typed("可", &typed));
+    let pending = Syllable {
+        tone: None,
+        ..typed[0]
+    };
+    assert!(lex.reads_as_typed("可", &[pending]));
+}

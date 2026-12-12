@@ -154,6 +154,10 @@ pub trait Lexicon: Send + Sync {
     fn completions(&self, _typed: &[Syllable], _before: &str, _n: usize) -> Vec<Completion> {
         Vec::new()
     }
+
+    fn reads_as_typed(&self, _text: &str, _typed: &[Syllable]) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -543,6 +547,15 @@ impl MemLexicon {
 }
 
 impl Lexicon for MemLexicon {
+    fn reads_as_typed(&self, text: &str, typed: &[Syllable]) -> bool {
+        typed.iter().any(Syllable::is_pending)
+            || [&*self.index, &*self.user].iter().any(|index| {
+                index
+                    .get(typed)
+                    .is_some_and(|v| v.iter().any(|e| e.text == text))
+            })
+    }
+
     fn lookup(&self, syls: &[Syllable]) -> Vec<Entry> {
         let base = toneless(syls);
         let mut best: HashMap<&str, f32> = HashMap::new();

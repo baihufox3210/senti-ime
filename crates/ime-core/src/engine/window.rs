@@ -79,14 +79,40 @@ pub(super) fn window_edits(s: &CtxState, lex: &dyn Lexicon, parts: &[String]) ->
             else {
                 continue;
             };
+            let faithful = |p: &[Segment]| {
+                p.iter()
+                    .all(|g| g.kind != SegKind::Zh || lex.reads_as_typed(&g.text, &g.syllables))
+            };
+            let floor = if faithful(&segs[i..=j]) {
+                None
+            } else {
+                paths
+                    .iter()
+                    .filter(|(_, p)| faithful(p))
+                    .map(|(c, _)| *c)
+                    .reduce(f32::min)
+            };
             let head: String = parts[..i].concat();
             let tail: String = parts[j + 1..].concat();
             let inner: Vec<usize> = segs[i..j].iter().map(|g| g.raw.end).collect();
             let mut shapes: Vec<(Vec<usize>, f32, usize)> = Vec::new();
             for (cost, path) in paths {
                 let alt: String = path.iter().map(|g| g.text.as_str()).collect();
-                let delta = cost - base;
+                let delta = match floor {
+                    Some(f) if faithful(&path) => cost - f,
+                    _ => cost - base,
+                };
                 if alt == shown || delta > WINDOW_MAX_DELTA {
+                    continue;
+                }
+                let retoned = path.iter().any(|g| {
+                    g.syllables.len() == 1
+                        && !segs[i..=j]
+                            .iter()
+                            .any(|o| o.raw == g.raw && o.text == g.text)
+                        && !lex.reads_as_typed(&g.text, &g.syllables)
+                });
+                if retoned {
                     continue;
                 }
                 if !inner.is_empty()
