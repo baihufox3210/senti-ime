@@ -982,6 +982,23 @@ impl Engine {
             }
         }
         s.job_alts = job_alts;
+        let typing: String = s
+            .segments
+            .iter()
+            .rev()
+            .take_while(|g| g.pending)
+            .map(|g| s.seg_text(g))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !typing.is_empty() {
+            for c in &mut candidates {
+                if let Some(head) = c.strip_suffix(typing.as_str()) {
+                    c.truncate(head.len());
+                }
+            }
+        }
 
         LlmJob {
             ctx,

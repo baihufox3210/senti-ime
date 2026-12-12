@@ -1295,15 +1295,23 @@ const LEX_CHONG: &str = "蟲\tㄔㄨㄥˊ\t20\n崇\tㄔㄨㄥˊ\t10\n重\tㄔㄨ
                          新\tㄒㄧㄣ\t30\n心\tㄒㄧㄣ\t30\n重新\tㄔㄨㄥˊ ㄒㄧㄣ\t3000\n";
 
 fn pick_auto(e: &mut Engine, want: &str) {
+    pick_while_typing(e, want, want);
+}
+
+fn pick_while_typing(e: &mut Engine, candidate: &str, shown: &str) {
     let job = last_job(e);
-    let best = job.candidates.iter().position(|c| c == want);
-    assert!(best.is_some(), "候選應包含 {want}：{:?}", job.candidates);
+    let best = job.candidates.iter().position(|c| c == candidate);
+    assert!(
+        best.is_some(),
+        "候選應包含 {candidate}：{:?}",
+        job.candidates
+    );
     let res = LlmResult {
         best,
         ..LlmResult::empty(&job)
     };
     assert!(e.apply_llm(res).is_some());
-    assert_eq!(e.composition(CTX), want);
+    assert_eq!(e.composition(CTX), shown);
 }
 
 #[test]
@@ -1352,7 +1360,7 @@ fn llm_edit_survives_when_many_homophones_crowd_the_alternatives() {
     );
     let mut e = engine_with(&lex, EngineConfig::default());
     type_str(&mut e, "2. x03ru");
-    pick_auto(&mut e, "都懶ru");
+    pick_while_typing(&mut e, "都懶", "都懶ru");
     type_str(&mut e, "4");
     assert!(
         e.composition(CTX).starts_with("都懶"),
@@ -1639,4 +1647,23 @@ fn a_word_matched_with_a_wrong_tone_leaves_the_typed_tones_tied_for_the_model() 
         .position(|c| c == "氣管咳")
         .unwrap_or_else(|| panic!("{:?}", job.candidates));
     assert_eq!(job.costs[i], Some(0.0));
+}
+
+#[test]
+fn llm_candidates_leave_out_the_syllable_being_typed() {
+    let mut e = engine_with(LEX_TONES, EngineConfig::default());
+    type_str(&mut e, "dk6xk");
+    let job = last_job(&mut e);
+    assert_eq!(e.composition(CTX), "殼xk");
+    assert!(
+        job.candidates.iter().all(|c| !c.contains("xk")),
+        "{:?}",
+        job.candidates
+    );
+    assert_eq!(job.candidates[0], "殼");
+    assert!(
+        job.candidates.iter().any(|c| c == "咳"),
+        "{:?}",
+        job.candidates
+    );
 }
