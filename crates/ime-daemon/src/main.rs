@@ -51,6 +51,7 @@ const USAGE: &str = "\
 
   --lexicon FILE      中文詞庫（預設在資料目錄找 lexicon.tsv，找不到用內建範例）
   --bigram FILE       語料詞 bigram 加分（預設在資料目錄找 bigram.tsv，找不到就不用）
+  --unigram FILE      語料詞頻修正（預設在資料目錄找 unigram.tsv，找不到就不用）
   --english FILE      英文字表（預設在資料目錄找 english.txt，找不到用內建範例）
   --model FILE        GGUF 語言模型（需 llama 功能；也可用 IME_LLAMA_MODEL，
                       預設在資料目錄找 models/model.gguf）
@@ -80,6 +81,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Args {
     lexicon: Option<PathBuf>,
     bigram: Option<PathBuf>,
+    unigram: Option<PathBuf>,
     english: Option<PathBuf>,
     model: Option<PathBuf>,
     llm_threads: Option<i32>,
@@ -99,6 +101,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
         match flag.as_str() {
             "--lexicon" => a.lexicon = Some(value()?.into()),
             "--bigram" => a.bigram = Some(value()?.into()),
+            "--unigram" => a.unigram = Some(value()?.into()),
             "--english" => a.english = Some(value()?.into()),
             "--model" => a.model = Some(value()?.into()),
             "--endpoint" => a.endpoint = Some(value()?),
@@ -166,6 +169,20 @@ fn with_corpus_bigrams(lex: MemLexicon, explicit: Option<&Path>) -> io::Result<M
         .map_err(|e| io::Error::new(e.kind(), format!("讀取 {} 失敗：{e}", path.display())))?;
     lex.with_corpus_bigrams_tsv(&text)
         .map_err(|e| invalid("語料詞組搭配", e))
+}
+
+fn with_corpus_unigrams(lex: MemLexicon, explicit: Option<&Path>) -> io::Result<MemLexicon> {
+    let Some(path) = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| paths::find_data("unigram.tsv"))
+    else {
+        log!("找不到 unigram.tsv，不使用語料詞頻修正");
+        return Ok(lex);
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("讀取 {} 失敗：{e}", path.display())))?;
+    lex.with_corpus_unigrams_tsv(&text)
+        .map_err(|e| invalid("語料詞頻修正", e))
 }
 
 fn take_first_run_tip(dir: &Path) -> Option<String> {
@@ -808,6 +825,7 @@ fn run(args: Args) -> io::Result<()> {
         load_text(args.lexicon.as_deref(), "lexicon.tsv", SAMPLE_LEX)?;
     let lexicon = MemLexicon::from_tsv(&lexicon_src).map_err(|e| invalid("中文詞庫", e))?;
     let lexicon = with_corpus_bigrams(lexicon, args.bigram.as_deref())?;
+    let lexicon = with_corpus_unigrams(lexicon, args.unigram.as_deref())?;
     let (watch, settings, problems) =
         ConfigWatch::new(paths::config_dir().join(CONFIG_FILE), lexicon.clone());
     for p in &problems {

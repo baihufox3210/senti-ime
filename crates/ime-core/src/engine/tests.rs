@@ -1633,7 +1633,7 @@ fn llm_candidates_keep_the_typed_tone_of_single_characters() {
 }
 
 const LEX_RETONED_WORD: &str =
-    "企管科\tㄑㄧˋ ㄍㄨㄢˇ ㄎㄜ\t1000\n氣管\tㄑㄧˋ ㄍㄨㄢˇ\t50\n咳\tㄎㄜˊ\t50\n科\tㄎㄜ\t10\n";
+    "企管科\tㄑㄧˋ ㄍㄨㄢˇ ㄎㄜ\t20000\n氣管\tㄑㄧˋ ㄍㄨㄢˇ\t50\n咳\tㄎㄜˊ\t50\n科\tㄎㄜ\t10\n";
 
 #[test]
 fn a_word_matched_with_a_wrong_tone_leaves_the_typed_tones_tied_for_the_model() {

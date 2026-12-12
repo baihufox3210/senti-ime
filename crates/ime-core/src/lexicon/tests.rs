@@ -48,7 +48,7 @@ fn entries_without_tone_mark_are_first_tone() {
     let exact = lex.lookup(&syls("ㄊㄧㄢˉ"))[0].cost;
     let other = lex.lookup(&syls("ㄊㄧㄢˊ"));
     assert_eq!(texts(&other), vec!["天"]);
-    assert!((other[0].cost - exact - FUZZY_TONE_PENALTY).abs() < 1e-4);
+    assert!((other[0].cost - exact - LONE_TONE_PENALTY).abs() < 1e-4);
 }
 
 #[test]
@@ -394,4 +394,45 @@ fn wrong_tone_characters_are_listed_but_do_not_read_as_typed() {
         ..typed[0]
     };
     assert!(lex.reads_as_typed("可", &[pending]));
+}
+
+#[test]
+fn a_lone_character_keeps_its_typed_tone_over_a_common_homophone() {
+    let lex = MemLexicon::from_tsv("是\tㄕˋ\t182405\n使\tㄕˇ\t1000\n").unwrap();
+    let hits = lex.lookup(&[Syllable::parse("ㄕˇ").unwrap()]);
+    let texts: Vec<&str> = hits.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["使", "是"]);
+    let only_other_tone = lex.lookup(&[Syllable::parse("ㄕˊ").unwrap()]);
+    assert_eq!(only_other_tone.first().map(|e| e.text.as_str()), Some("是"));
+}
+
+#[test]
+fn corpus_unigrams_shift_the_cost_of_a_word() {
+    let base = MemLexicon::from_tsv("在\tㄗㄞˋ\t10\n再\tㄗㄞˋ\t10\n").unwrap();
+    let typed = [Syllable::parse("ㄗㄞˋ").unwrap()];
+    let tuned = base
+        .with_corpus_unigrams_tsv("# x\n在\t1.5\n再\t-0.5\n")
+        .unwrap();
+    let cost = |lex: &MemLexicon, w: &str| {
+        lex.lookup(&typed)
+            .into_iter()
+            .find(|e| e.text == w)
+            .unwrap()
+            .cost
+    };
+    assert!((cost(&base, "在") - cost(&tuned, "在") - 1.5).abs() < 1e-4);
+    assert!((cost(&tuned, "再") - cost(&base, "再") - 0.5).abs() < 1e-4);
+    assert!(base.with_corpus_unigrams_tsv("在\n").is_err());
+}
+
+#[test]
+fn text_ending_outside_a_han_run_counts_as_a_sentence_start() {
+    let lex = MemLexicon::from_tsv("再\tㄗㄞˋ\t10\n")
+        .unwrap()
+        .with_corpus_bigrams_tsv("。\t再\t1.0\n好\t再\t2.0\n")
+        .unwrap();
+    assert_eq!(bigram_after(&lex, "", "再"), 1.0);
+    assert_eq!(bigram_after(&lex, "你好，", "再"), 1.0);
+    assert_eq!(bigram_after(&lex, "ok ", "再"), 1.0);
+    assert_eq!(bigram_after(&lex, "你好", "再"), 2.0);
 }

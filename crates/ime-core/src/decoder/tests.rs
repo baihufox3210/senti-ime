@@ -582,3 +582,22 @@ fn words_around_a_window_change_its_ranking() {
     assert_eq!(top(Before::Word("貳"), None), "衣");
     assert_eq!(top(Before::Nothing, Some("一")), "衣");
 }
+
+#[test]
+fn sentence_boundaries_pick_the_word_that_starts_or_ends_a_sentence() {
+    let base = lex(
+        "再\tㄗㄞˋ\t50\n在\tㄗㄞˋ\t60\n說\tㄕㄨㄛ\t100\n好\tㄏㄠˇ\t100\n的\tㄉㄜ˙\t50\n得\tㄉㄜ˙\t60\n",
+    );
+    let start = zh_run(&["ㄗㄞˋ", "ㄕㄨㄛ"]);
+    let end = zh_run(&["ㄏㄠˇ", "ㄉㄜ˙"]);
+    assert_eq!(texts(&decode(&start, &base)), ["在", "說"]);
+    assert_eq!(texts(&decode(&end, &base)), ["好", "得"]);
+    let bounded = base
+        .with_corpus_bigrams_tsv("。\t再\t1.0\n的\t。\t1.0\n")
+        .unwrap();
+    assert_eq!(texts(&decode(&start, &bounded)), ["再", "說"]);
+    assert_eq!(texts(&decode(&end, &bounded)), ["好", "的"]);
+    let d = Decoder::default();
+    let best = d.nbest_scored(&end, &bounded, &[], 1);
+    assert_eq!(texts(&best[0].1), ["好", "的"]);
+}

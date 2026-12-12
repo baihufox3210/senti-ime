@@ -5,8 +5,11 @@ use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
 
+pub const BOUNDARY: &str = "。";
+
 const PENDING_PENALTY: f32 = 0.3;
-const FUZZY_TONE_PENALTY: f32 = 6.0;
+const FUZZY_TONE_PENALTY: f32 = 8.0;
+const LONE_TONE_PENALTY: f32 = 14.0;
 const NEUTRAL_TONE_PENALTY: f32 = 2.0;
 const USER_WORD_FREQ: f64 = 1000.0;
 const COMMON_CHAR_FREQ: f64 = 100.0;
@@ -167,6 +170,10 @@ pub struct Completion {
     pub conf: f32,
 }
 
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}')
+}
+
 pub fn context_tail(text: &str) -> &str {
     let start = text
         .char_indices()
@@ -177,6 +184,9 @@ pub fn context_tail(text: &str) -> &str {
 }
 
 pub fn bigram_after(lex: &dyn Lexicon, before: &str, next: &str) -> f32 {
+    if before.chars().last().is_none_or(|c| !is_han(c)) {
+        return lex.bigram(BOUNDARY, next);
+    }
     before
         .char_indices()
         .rev()
@@ -282,6 +292,7 @@ pub struct MemLexicon {
     common: Arc<HashSet<Syllable>>,
     boost: HashMap<String, f32>,
     weights: Arc<HashMap<String, f32>>,
+    corpus_unigrams: Arc<FxHashMap<Box<str>, f32>>,
     bigrams: Arc<FxHashMap<String, FxHashMap<String, f32>>>,
     corpus_bigrams: Arc<PairTable>,
     total: f64,
@@ -383,6 +394,7 @@ impl MemLexicon {
             common: Arc::new(common),
             boost: HashMap::new(),
             weights: Arc::default(),
+            corpus_unigrams: Arc::default(),
             bigrams: Arc::default(),
             corpus_bigrams: Arc::default(),
             total,
@@ -407,6 +419,7 @@ impl MemLexicon {
                 _ if q.is_pending() => PENDING_PENALTY,
                 _ if key.len() > 1 && k.tone == Some(Tone::T5) => NEUTRAL_TONE_PENALTY,
                 _ if self.exact_tones || wrong > 0 => return None,
+                _ if key.len() == 1 => LONE_TONE_PENALTY,
                 _ => {
                     wrong += 1;
                     FUZZY_TONE_PENALTY
@@ -496,6 +509,29 @@ impl MemLexicon {
     /// Corpus word-pair bonuses (`前詞<TAB>後詞<TAB>加分`, natural-log units, `#` comments).
     /// They are kept apart from the user's own pairs (`with_bigrams`), which are refreshed while
     /// typing, and the two are added when looked up.
+    pub fn with_corpus_unigrams_tsv(&self, text: &str) -> Result<Self, String> {
+        let mut table: FxHashMap<Box<str>, f32> = FxHashMap::default();
+        for (i, line) in text.lines().enumerate() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let (Some(word), Some(w)) = (cols.next(), cols.next()) else {
+                return Err(format!("詞頻修正第 {} 行欄位不足", i + 1));
+            };
+            let w: f32 = w
+                .trim()
+                .parse()
+                .map_err(|_| format!("詞頻修正第 {} 行加分不是數字", i + 1))?;
+            table.insert(word.into(), w);
+        }
+        table.shrink_to_fit();
+        Ok(MemLexicon {
+            corpus_unigrams: Arc::new(table),
+            ..self.clone()
+        })
+    }
+
     pub fn with_corpus_bigrams_tsv(&self, text: &str) -> Result<Self, String> {
         Ok(MemLexicon {
             corpus_bigrams: Arc::new(PairTable::from_tsv(text)?),
@@ -537,7 +573,12 @@ impl MemLexicon {
     fn accumulate<'a>(&self, entries: &'a [Entry], penalty: f32, best: &mut HashMap<&'a str, f32>) {
         for e in entries {
             let boost = self.boost.get(e.text.as_str()).copied().unwrap_or(0.0);
-            let weight = self.weights.get(e.text.as_str()).copied().unwrap_or(0.0);
+            let weight = self.weights.get(e.text.as_str()).copied().unwrap_or(0.0)
+                + self
+                    .corpus_unigrams
+                    .get(e.text.as_str())
+                    .copied()
+                    .unwrap_or(0.0);
             let cost = e.cost + penalty - boost - weight;
             best.entry(e.text.as_str())
                 .and_modify(|c| *c = c.min(cost))

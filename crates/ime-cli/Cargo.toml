@@ -14,6 +14,7 @@ ime-protocol.workspace = true
 ime-history.workspace = true
 ime-platform.workspace = true
 ime-predictor = { workspace = true, optional = true }
+rustc-hash.workspace = true
 
 [features]
 llama = ["dep:ime-predictor", "ime-predictor/llama"]

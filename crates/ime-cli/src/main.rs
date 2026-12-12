@@ -21,6 +21,7 @@ use std::sync::Arc;
 #[cfg_attr(not(feature = "llama"), allow(dead_code))]
 mod bench;
 mod ghost;
+mod ngram;
 mod replay;
 
 use ghost::*;
@@ -47,6 +48,11 @@ const USAGE: &str = "\
                                  只有前幾個詞吻合就按 Shift+右鍵逐詞接受，只印統計；
                                  --no-phrases／--no-model 只評估其中一種（評估模型需 llama 功能）；
                                  --out 逐句寫入「淨省鍵數<TAB>鍵數」（不含內容）
+  ime-cli ngram --out 目錄 [--min-count N] [--weight W] [--unigram-weight U] [--unigram-cap C] [--min-bonus B]
+                                 從 stdin 讀語料（一行一段文字），用 IME_LEXICON 的詞分詞後統計，
+                                 寫出 unigram.tsv（語料與詞庫頻率的落差）與 bigram.tsv（搭配強度，
+                                 。代表句首／句尾）；預設 min-count 5、weight 0.8、unigram-weight 0.8、
+                                 unigram-cap 4、min-bonus 0.5
   ime-cli bench-lm (--corpus 檔案 | --history) [--limit N] [--out 檔案]
                                  語言模型基準：每字位元數（跨詞表可比）與同音詞判別力（需 llama 功能）；
                                  --corpus 一行一段文字；--history 用自己的輸入紀錄，只印統計
@@ -55,6 +61,7 @@ const USAGE: &str = "\
   IME_LEXICON      中文詞庫路徑，未設定時使用內建範例
   IME_ENGLISH      英文字表路徑，未設定時使用內建範例
   IME_BIGRAM       語料詞 bigram 加分檔（前詞<TAB>後詞<TAB>加分），未設定時不使用
+  IME_UNIGRAM      語料詞頻修正檔（詞<TAB>加分），未設定時不使用
   IME_LLAMA_MODEL  --llm 使用的 GGUF 模型
   IME_LLAMA_LOG    設定後顯示 llama.cpp 的日誌（預設靜音）
   IME_SWITCH_MARGIN   覆寫語言模型切換門檻
@@ -86,6 +93,13 @@ impl Ime {
     fn load() -> CliResult<Self> {
         let mut lex = MemLexicon::from_tsv(&load("IME_LEXICON", SAMPLE_LEX)?)
             .map_err(|e| format!("中文詞庫格式錯誤：{e}"))?;
+        if let Some(path) = std::env::var_os("IME_UNIGRAM") {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("讀取 {} 失敗：{e}", path.to_string_lossy()))?;
+            lex = lex
+                .with_corpus_unigrams_tsv(&text)
+                .map_err(|e| format!("語料詞頻修正格式錯誤：{e}"))?;
+        }
         if let Some(path) = std::env::var_os("IME_BIGRAM") {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("讀取 {} 失敗：{e}", path.to_string_lossy()))?;
@@ -734,6 +748,38 @@ fn run() -> CliResult<ExitCode> {
             )
         }
         "bench-lm" => bench_lm(&Ime::load()?, rest),
+        "ngram" => {
+            let known = [
+                "--out",
+                "--min-count",
+                "--weight",
+                "--unigram-weight",
+                "--unigram-cap",
+                "--min-bonus",
+            ];
+            if rest.len() % 2 != 0 || rest.iter().step_by(2).any(|a| !known.contains(&a.as_str())) {
+                return Err(ngram::NGRAM_USAGE.into());
+            }
+            let num = |flag: &str, default: f64| -> CliResult<f64> {
+                flag_value(rest, flag)?.map_or(Ok(default), |v| {
+                    v.parse::<f64>().map_err(|_| ngram::NGRAM_USAGE.into())
+                })
+            };
+            ngram::ngram(
+                &load("IME_LEXICON", SAMPLE_LEX)?,
+                ngram::NgramOpts {
+                    out: flag_value(rest, "--out")?
+                        .ok_or(ngram::NGRAM_USAGE)?
+                        .to_string(),
+                    min_count: num("--min-count", 5.0)? as u32,
+                    weight: num("--weight", 0.8)?,
+                    unigram_weight: num("--unigram-weight", 0.8)?,
+                    unigram_cap: num("--unigram-cap", 4.0)?,
+                    min_bonus: num("--min-bonus", 0.5)?,
+                },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)

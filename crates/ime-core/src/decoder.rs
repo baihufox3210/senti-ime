@@ -1,4 +1,4 @@
-use crate::lexicon::{Entry, Lexicon, bigram_after};
+use crate::lexicon::{BOUNDARY, Entry, Lexicon, bigram_after};
 use crate::segment::{Span, SpanKind};
 use crate::syllable::Syllable;
 
@@ -230,7 +230,14 @@ impl Decoder {
         locks: &[Lock],
         k: usize,
     ) -> Vec<(f32, Vec<Segment>)> {
-        self.nbest_between(spans, lex, locks, k, Before::lead(&self.lead), None)
+        self.nbest_between(
+            spans,
+            lex,
+            locks,
+            k,
+            Before::lead(&self.lead),
+            Some(BOUNDARY),
+        )
     }
 
     pub fn nbest_between(
@@ -251,7 +258,7 @@ impl Decoder {
         for (gi, group) in groups.into_iter().enumerate() {
             if is_zh(&group[0]) {
                 let before = if gi == 0 { before } else { Before::Nothing };
-                let next = if gi == last { next } else { None };
+                let next = if gi == last { next } else { Some(BOUNDARY) };
                 parts.push(run_nbest(group, lex, &self.cfg, locks, k, before, next));
             } else {
                 parts.push(vec![Path {
@@ -332,17 +339,14 @@ impl<'a> Before<'a> {
 
     fn bonus(self, lex: &dyn Lexicon, next: &str) -> f32 {
         match self {
-            Before::Nothing => 0.0,
+            Before::Nothing => lex.bigram(BOUNDARY, next),
             Before::Word(w) => lex.bigram(w, next),
             Before::Text(t) => bigram_after(lex, t, next),
         }
     }
 
     fn cap(self) -> Option<f32> {
-        match self {
-            Before::Nothing => None,
-            Before::Word(_) | Before::Text(_) => Some(f32::INFINITY),
-        }
+        Some(f32::INFINITY)
     }
 }
 
@@ -447,6 +451,13 @@ impl Lattice {
             0.0
         } else {
             lex.bigram(self.text(k, prev), next)
+        }
+    }
+
+    fn tail(&self, lex: &dyn Lexicon, n: usize, node: &Node, next: Option<&str>) -> f32 {
+        match next {
+            Some(w) if n > 0 && node.cap.is_some() => lex.bigram(self.text(n, node), w),
+            _ => 0.0,
         }
     }
 
@@ -675,8 +686,9 @@ impl Lattice {
     ) -> Vec<Segment> {
         let n = syls.len();
         let last = &self.nodes[n];
+        let total = |i: usize| last[i].best - self.tail(lex, n, &last[i], Some(BOUNDARY));
         let Some(mut i) = (0..last.len()).reduce(|b, i| {
-            if last[i].beats(last[b].best, last[b].count) {
+            if better(total(i), last[i].count, total(b), last[b].count) {
                 i
             } else {
                 b
@@ -712,10 +724,7 @@ impl Lattice {
         let mut arena: Vec<(usize, usize, usize)> = Vec::new();
         let mut heap = BinaryHeap::new();
         for (i, node) in self.nodes[n].iter().enumerate() {
-            let tail = match next {
-                Some(w) if n > 0 && node.cap.is_some() => lex.bigram(self.text(n, node), w),
-                _ => 0.0,
-            };
+            let tail = self.tail(lex, n, node, next);
             arena.push((usize::MAX, n, i));
             heap.push(Ranked {
                 cost: node.best - tail,

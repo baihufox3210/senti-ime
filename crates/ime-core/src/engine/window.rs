@@ -1,4 +1,5 @@
 use super::*;
+use crate::lexicon::BOUNDARY;
 
 const REPEAT_COST: f32 = 4.0;
 const WINDOW_SEGMENTS: usize = 3;
@@ -25,10 +26,12 @@ fn before_window(s: &CtxState, i: usize) -> Before<'_> {
 }
 
 fn after_window(s: &CtxState, j: usize) -> Option<&str> {
-    s.segments
-        .get(j + 1)
-        .filter(|g| g.kind == SegKind::Zh && !g.locked && !g.auto_corrected)
-        .map(|g| g.text.as_str())
+    match s.segments.get(j + 1) {
+        None => Some(BOUNDARY),
+        Some(g) if g.kind != SegKind::Zh => Some(BOUNDARY),
+        Some(g) if g.locked || g.auto_corrected => None,
+        Some(g) => Some(g.text.as_str()),
+    }
 }
 
 pub(super) fn window_edits(s: &CtxState, lex: &dyn Lexicon, parts: &[String]) -> Vec<WindowEdit> {
